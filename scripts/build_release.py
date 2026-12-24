@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import shutil
+import stat
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_PKG = ROOT / "src" / "subgen"
+DIST = ROOT / "dist"
+VERSION = "0.2.0"
+
+COMMON_FILES = [
+    "pyproject.toml",
+    "README.md",
+    "GUIDE.md",
+    ".gitignore",
+    ".gitattributes",
+]
+WINDOWS_FILES = [
+    "setup_portable.bat",
+    "launch_gui.bat",
+    "launch_tui.bat",
+    "clean_cache.bat",
+    "build.bat",
+]
+TERMUX_FILES = [
+    "termux/setup_termux.sh",
+    "termux/launch_tui.sh",
+    "termux/launch_gui.sh",
+    "termux/clean_cache.sh",
+    "termux/TERMUX_GUIDE.md",
+]
+
+
+def _iter_tree(base: Path) -> list[Path]:
+    out: list[Path] = []
+    for p in sorted(base.rglob("*")):
+        if p.is_file() and "__pycache__" not in p.parts and p.suffix not in (".pyc", ".pyo"):
+            out.append(p)
+    return out
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _wheel_hash(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def build_wheel() -> Path:
+    """Build a standards-compliant PEP 427 pure-Python wheel (zero external build deps)."""
+    whl_path = DIST / f"subgen-{VERSION}-py3-none-any.whl"
+    dist_info = f"subgen-{VERSION}.dist-info"
+    records: list[tuple[str, str, int]] = []
+
+    metadata = "\n".join(
+        [
+            "Metadata-Version: 2.1",
+            "Name: subgen",
+            f"Version: {VERSION}",
+            "Summary: Portable stage-cached video & music subtitle workbench (GUI + TUI + Termux)",
+            "Requires-Python: >=3.10",
+            "Requires-Dist: pyyaml>=6.0",
+            "Provides-Extra: asr",
+            'Requires-Dist: faster-whisper>=1.0.3; extra == "asr"',
+            "Provides-Extra: music",
+            'Requires-Dist: demucs>=4.0.1; extra == "music"',
+            "Provides-Extra: align",
+            'Requires-Dist: stable-ts>=2.17; extra == "align"',
+            "Provides-Extra: dev",
+            'Requires-Dist: pytest>=8.0; extra == "dev"',
+            "",
+        ]
+    ).encode("utf-8")
+
+    wheel_meta = "\n".join(
+        [
+            "Wheel-Version: 1.0",
+            "Generator: subgen-build",
+            "Root-Is-Purelib: true",
+            "Tag: py3-none-any",
+            "",
+        ]
+    ).encode("utf-8")
+
+    entry_points = "[console_scripts]\nsubgen = subgen.cli:main\n".encode("utf-8")
+
+    with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in _iter_tree(SRC_PKG):
+            arc = file_path.relative_to(ROOT / "src").as_posix()
+            raw = file_path.read_bytes()
+            zf.writestr(arc, raw)
+            records.append((arc, _wheel_hash(raw), len(raw)))
+
+        for rel, raw in (
+            (f"{dist_info}/METADATA", metadata),
+            (f"{dist_info}/WHEEL", wheel_meta),
+            (f"{dist_info}/entry_points.txt", entry_points),
+        ):
+            zf.writestr(rel, raw)
+            records.append((rel, _wheel_hash(raw), len(raw)))
+
+        rec_lines = [f"{a},{h},{s}" for a, h, s in records]
+        rec_lines.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", ("\n".join(rec_lines) + "\n").encode("utf-8"))
+
+    return whl_path
+
+
+def build_sdist() -> Path:
+    sdist_path = DIST / f"subgen-{VERSION}.tar.gz"
+    prefix = f"subgen-{VERSION}"
+    with tarfile.open(sdist_path, "w:gz") as tf:
+        files: list[Path] = []
+        for rel in COMMON_FILES + WINDOWS_FILES + TERMUX_FILES:
+            p = ROOT / rel
+            if p.exists():
+                files.append(p)
+        for folder in ("src", "configs", "scripts", "tests"):
+            d = ROOT / folder
+            if d.exists():
+                files.extend(_iter_tree(d))
+
+        for p in files:
+            rel_posix = p.relative_to(ROOT).as_posix()
+            raw = p.read_bytes()
+            if p.suffix == ".sh":
+                raw = raw.replace(b"\r\n", b"\n")
+            info = tarfile.TarInfo(name=f"{prefix}/{rel_posix}")
+            info.size = len(raw)
+            info.mode = 0o755 if p.suffix == ".sh" else 0o644
+            tf.addfile(info, io.BytesIO(raw))
+    return sdist_path
+
+
+def build_windows_portable_zip() -> Path:
+    zip_path = DIST / f"subgen-{VERSION}-windows-portable.zip"
+    prefix = f"subgen-{VERSION}-windows"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        files: list[Path] = []
+        for rel in COMMON_FILES + WINDOWS_FILES:
+            p = ROOT / rel
+            if p.exists():
+                files.append(p)
+        for folder in ("src", "configs", "scripts"):
+            d = ROOT / folder
+            if d.exists():
+                files.extend(_iter_tree(d))
+        for p in files:
+            rel_posix = p.relative_to(ROOT).as_posix()
+            zf.write(p, f"{prefix}/{rel_posix}")
+    return zip_path
+
+
+def build_termux_portable_tarball() -> Path:
+    tar_path = DIST / f"subgen-{VERSION}-termux-portable.tar.gz"
+    prefix = f"subgen-{VERSION}-termux"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        files: list[Path] = []
+        for rel in COMMON_FILES + TERMUX_FILES:
+            p = ROOT / rel
+            if p.exists():
+                files.append(p)
+        for folder in ("src", "configs", "scripts"):
+            d = ROOT / folder
+            if d.exists():
+                files.extend(_iter_tree(d))
+
+        for p in files:
+            rel_posix = p.relative_to(ROOT).as_posix()
+            raw = p.read_bytes()
+            if p.suffix == ".sh":
+                raw = raw.replace(b"\r\n", b"\n")
+            info = tarfile.TarInfo(name=f"{prefix}/{rel_posix}")
+            info.size = len(raw)
+            info.mode = 0o755 if p.suffix == ".sh" else 0o644
+            tf.addfile(info, io.BytesIO(raw))
+    return tar_path
+
+
+def main() -> int:
+    if DIST.exists():
+        shutil.rmtree(DIST)
+    DIST.mkdir(parents=True, exist_ok=True)
+
+    artifacts = [
+        build_wheel(),
+        build_sdist(),
+        build_windows_portable_zip(),
+        build_termux_portable_tarball(),
+    ]
+
+    sums_lines = []
+    print(f"Built Subgen v{VERSION} release artifacts in {DIST}:")
+    for art in artifacts:
+        digest = _sha256_file(art)
+        size_kb = art.stat().st_size / 1024.0
+        sums_lines.append(f"{digest}  {art.name}")
+        print(f"  ✓ {art.name:<40s} ({size_kb:6.1f} KB)  sha256:{digest[:12]}...")
+
+    sums_path = DIST / "SHA256SUMS.txt"
+    sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+    print(f"  ✓ {sums_path.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
