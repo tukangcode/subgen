@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from subgen.config import SubgenConfig
+from subgen.export.metadata import ReleaseMetadata
+from subgen.export.mux import mux_softsub
+from subgen.lyrics.online import (
+    compare_lyrics,
+    map_lyrics_to_existing_timings,
+    parse_lrc,
+    search_lrclib,
+)
+from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline
+from subgen.post.qa import build_qa_report
+from subgen.utils.cache import (
+    StageCache,
+    clean_all_cache,
+    clean_job_cache,
+    clean_models_and_pip,
+    list_cached_jobs,
+)
+from subgen.utils.hardware import detect_hardware
+from subgen.utils.paths import CACHE_DIR, OUTPUT_DIR, PROJECT_ROOT, configure_portable_env, storage_summary
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
+
+
+class _TaskManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.active_job: dict[str, Any] = {
+            "running": False,
+            "stage": "idle",
+            "progress": 0,
+            "message": "Ready",
+            "error": None,
+            "result": None,
+            "logs": [],
+        }
+        self.installer: dict[str, Any] = {
+            "running": False,
+            "target": "",
+            "returncode": None,
+            "logs": [],
+        }
+
+    def start_pipeline_job(self, payload: dict[str, Any]) -> bool:
+        with self._lock:
+            if self.active_job["running"]:
+                return False
+            self.active_job = {
+                "running": True,
+                "stage": "starting",
+                "progress": 2,
+                "message": "Starting pipeline...",
+                "error": None,
+                "result": None,
+                "logs": [f"[{time.strftime('%H:%M:%S')}] Job started"],
+            }
+
+        def _worker() -> None:
+            def _progress(stage: str, pct: int, msg: str) -> None:
+                with self._lock:
+                    self.active_job["stage"] = stage
+                    self.active_job["progress"] = pct
+                    self.active_job["message"] = msg
+                    self.active_job["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+            try:
+                mode = str(payload.get("mode", "speech"))
+                overrides = {
+                    "model_size": payload.get("model_size"),
+                    "language": payload.get("language"),
+                    "separator": payload.get("separator"),
+                    "separate_vocals": bool(payload.get("separator") not in (None, "", "none")),
+                    "use_vad": bool(payload.get("use_vad", True)),
+                    "max_cpl": int(payload["max_cpl"]) if payload.get("max_cpl") else None,
+                    "max_cps": float(payload["max_cps"]) if payload.get("max_cps") else None,
+                    "initial_prompt": (payload.get("initial_prompt") or "").strip() or None,
+                    "formats": payload.get("formats") or ["srt", "vtt", "json"],
+                    "cache_dir": str(CACHE_DIR),
+                }
+                cfg = SubgenConfig.from_preset(mode, overrides=overrides)
+                in_path = Path(str(payload["input_path"]))
+                out_dir = Path(str(payload.get("out_dir") or OUTPUT_DIR))
+                lyrics_path = Path(str(payload["lyrics_path"])) if payload.get("lyrics_path") else None
+                meta = ReleaseMetadata.from_dict(payload.get("metadata"))
+                result = run_pipeline(
+                    input_path=in_path,
+                    cfg=cfg,
+                    out_dir=out_dir,
+                    lyrics_path=lyrics_path,
+                    metadata=meta,
+                    force=bool(payload.get("force", False)),
+                    progress_cb=_progress,
+                )
+                with self._lock:
+                    self.active_job["running"] = False
+                    self.active_job["progress"] = 100
+                    self.active_job["stage"] = "done"
+                    self.active_job["result"] = result
+            except Exception as exc:
+                with self._lock:
+                    self.active_job["running"] = False
+                    self.active_job["stage"] = "error"
+                    self.active_job["error"] = str(exc)
+                    self.active_job["message"] = f"Failed: {exc}"
+                    self.active_job["logs"].append(f"[{time.strftime('%H:%M:%S')}] ERROR: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def start_install(self, extra: str) -> bool:
+        allowed = {"asr", "music", "vad", "align", "dev"}
+        if extra not in allowed:
+            raise ValueError(f"Unsupported backend extra: {extra}")
+        with self._lock:
+            if self.installer["running"]:
+                return False
+            self.installer = {
+                "running": True,
+                "target": extra,
+                "returncode": None,
+                "logs": [f"Installing [{extra}] into portable runtime: {sys.executable}"],
+            }
+
+        def _worker() -> None:
+            configure_portable_env()
+            cmd = [sys.executable, "-m", "pip", "install", "-e", f"{PROJECT_ROOT}[{extra}]"]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    with self._lock:
+                        self.installer["logs"].append(line.rstrip())
+                        if len(self.installer["logs"]) > 200:
+                            self.installer["logs"] = self.installer["logs"][-200:]
+                rc = proc.wait()
+                with self._lock:
+                    self.installer["returncode"] = rc
+                    self.installer["running"] = False
+            except Exception as exc:
+                with self._lock:
+                    self.installer["logs"].append(f"ERROR: {exc}")
+                    self.installer["returncode"] = 1
+                    self.installer["running"] = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
+    def job_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.active_job)
+
+    def install_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.installer)
+
+
+TASKS = _TaskManager()
+
+
+def _browse_local_file(kind: str = "media") -> str:
+    """Open a native OS file picker dialog in a short-lived Python subprocess."""
+    if kind == "dir":
+        code = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p = filedialog.askdirectory(title='Select Folder'); print(p or '')"
+        )
+    elif kind == "lyrics":
+        code = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p = filedialog.askopenfilename(title='Select Lyrics File', "
+            "filetypes=[('Lyrics/Text', '*.txt *.lrc *.srt'), ('All', '*.*')]); print(p or '')"
+        )
+    else:
+        code = (
+            "import tkinter as tk; from tkinter import filedialog; "
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+            "p = filedialog.askopenfilename(title='Select Video or Audio File', "
+            "filetypes=[('Media', '*.mp4 *.mkv *.mov *.webm *.avi *.mp3 *.wav *.flac *.m4a *.ogg'), ('All', '*.*')]); "
+            "print(p or '')"
+        )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    return res.stdout.strip()
+
+
+def _scan_nearby_media() -> list[dict[str, Any]]:
+    roots = [PROJECT_ROOT.parent, OUTPUT_DIR]
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        try:
+            for p in sorted(root.iterdir()):
+                if p.is_file() and p.suffix.lower() in MEDIA_EXTS:
+                    key = str(p.resolve())
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(
+                            {
+                                "name": p.name,
+                                "path": key,
+                                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                            }
+                        )
+        except OSError:
+            pass
+    return found[:40]
+
+
+class SubgenHandler(BaseHTTPRequestHandler):
+    server_version = "SubgenStudio/0.2"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return  # keep console clean
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        body = self.rfile.read(length).decode("utf-8")
+        return json.loads(body) if body else {}
+
+    def _serve_static(self, rel: str) -> None:
+        clean = "index.html" if rel in ("", "/") else rel.lstrip("/")
+        target = (STATIC_DIR / clean).resolve()
+        if not target.exists() or not target.is_file() or STATIC_DIR.resolve() not in target.parents:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        ctype, _ = mimetypes.guess_type(str(target))
+        raw = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _stream_media(self, path_str: str) -> None:
+        p = Path(path_str)
+        if not p.exists() or not p.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, "Media file not found")
+            return
+        file_size = p.stat().st_size
+        ctype, _ = mimetypes.guess_type(str(p))
+        ctype = ctype or "application/octet-stream"
+
+        range_header = self.headers.get("Range")
+        start = 0
+        end = file_size - 1
+        status = HTTPStatus.OK
+
+        if range_header and range_header.startswith("bytes="):
+            spec = range_header.replace("bytes=", "").split(",")[0]
+            s_part, _, e_part = spec.partition("-")
+            if s_part:
+                start = int(s_part)
+            if e_part:
+                end = min(file_size - 1, int(e_part))
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        self.end_headers()
+
+        with p.open("rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(65536, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except BrokenPipeError:
+                    break
+                remaining -= len(chunk)
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            if path == "/api/status":
+                self._send_json(
+                    {
+                        "hardware": detect_hardware().to_dict(),
+                        "default_output_dir": str(OUTPUT_DIR),
+                        "nearby_media": _scan_nearby_media(),
+                        "cached_jobs": list_cached_jobs(CACHE_DIR),
+                    }
+                )
+            elif path == "/api/job-status":
+                self._send_json(TASKS.job_snapshot())
+            elif path == "/api/install-status":
+                self._send_json(TASKS.install_snapshot())
+            elif path == "/api/storage":
+                self._send_json(
+                    {
+                        "storage": storage_summary(),
+                        "cached_jobs": list_cached_jobs(CACHE_DIR),
+                    }
+                )
+            elif path == "/api/job/load":
+                job_id = (qs.get("job_id") or [""])[0]
+                cache = StageCache(CACHE_DIR, job_id)
+                info = cache.read_json("media_info.json") if cache.exists("media_info.json") else {}
+                cues = []
+                if cache.exists("edited_cues.json"):
+                    cues = cache.read_json("edited_cues.json")
+                elif cache.exists("transcript_raw.json"):
+                    raw = cache.read_json("transcript_raw.json")
+                    cues = [
+                        {
+                            "index": i + 1,
+                            "start": s["start"],
+                            "end": s["end"],
+                            "text": s["text"],
+                            "words": s.get("words", []),
+                        }
+                        for i, s in enumerate(raw.get("segments", []))
+                    ]
+                qa = cache.read_json("qa_report.json") if cache.exists("qa_report.json") else {}
+                self._send_json({"job_id": job_id, "media_info": info, "cues": cues, "qa": qa})
+            elif path == "/api/media":
+                media_path = (qs.get("path") or [""])[0]
+                self._stream_media(media_path)
+            elif path == "/api/guide":
+                guide_p = PROJECT_ROOT / "GUIDE.md"
+                text = guide_p.read_text(encoding="utf-8") if guide_p.exists() else "Guide not found."
+                self._send_json({"markdown": text})
+            else:
+                self._serve_static(path)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=500)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json()
+
+            if path == "/api/browse":
+                chosen = _browse_local_file(str(body.get("kind", "media")))
+                self._send_json({"path": chosen})
+
+            elif path == "/api/run":
+                started = TASKS.start_pipeline_job(body)
+                if not started:
+                    self._send_json({"error": "Another job is already running."}, status=409)
+                    return
+                self._send_json({"started": True})
+
+            elif path == "/api/install-backend":
+                started = TASKS.start_install(str(body.get("extra", "asr")))
+                if not started:
+                    self._send_json({"error": "An installation is already running."}, status=409)
+                    return
+                self._send_json({"started": True})
+
+            elif path == "/api/lyrics/search":
+                results = search_lrclib(
+                    query=str(body.get("query", "")),
+                    track_name=str(body.get("track_name", "")),
+                    artist_name=str(body.get("artist_name", "")),
+                )
+                self._send_json({"results": results})
+
+            elif path == "/api/lyrics/compare":
+                diff = compare_lyrics(body.get("cues") or [], str(body.get("reference_text", "")))
+                self._send_json(diff)
+
+            elif path == "/api/lyrics/parse-lrc":
+                cues = parse_lrc(
+                    str(body.get("lrc_text", "")),
+                    total_duration_s=body.get("duration_s"),
+                )
+                self._send_json({"cues": [c.__dict__ for c in cues]})
+
+            elif path == "/api/lyrics/map-timings":
+                mapped = map_lyrics_to_existing_timings(
+                    body.get("cues") or [],
+                    str(body.get("reference_text", "")),
+                )
+                self._send_json({"cues": mapped})
+
+            elif path == "/api/cues/qa":
+                cfg = SubgenConfig.from_preset(str(body.get("mode", "speech")))
+                cues = cues_from_dicts(body.get("cues") or [])
+                qa = build_qa_report(cues, [], cfg)
+                self._send_json({"qa": qa})
+
+            elif path == "/api/cues/save":
+                job_id = str(body.get("job_id") or "")
+                cues = body.get("cues") or []
+                if job_id:
+                    cache = StageCache(CACHE_DIR, job_id)
+                    cache.write_json("edited_cues.json", cues)
+                self._send_json({"saved": True, "count": len(cues)})
+
+            elif path == "/api/export":
+                cues = cues_from_dicts(body.get("cues") or [])
+                if not cues:
+                    self._send_json({"error": "No subtitle cues to export."}, status=400)
+                    return
+                meta = ReleaseMetadata.from_dict(body.get("metadata"))
+                out_dir = Path(str(body.get("out_dir") or OUTPUT_DIR))
+                stem = str(body.get("stem") or meta.title or "subtitles").strip() or "subtitles"
+                formats = body.get("formats") or ["srt", "vtt", "ass", "lrc", "json"]
+                cfg = SubgenConfig.from_preset(str(body.get("mode", "speech")))
+                qa = build_qa_report(cues, [], cfg)
+                written = export_cues(cues, out_dir, stem, formats, qa=qa, metadata=meta)
+                outputs = [str(p) for p in written]
+
+                job_id = str(body.get("job_id") or "")
+                if job_id:
+                    cache = StageCache(CACHE_DIR, job_id)
+                    cache.write_json("edited_cues.json", [c.__dict__ for c in cues])
+                    cache.write_json("release_metadata.json", meta.to_dict())
+
+                mux_container = str(body.get("mux_container") or "none").lower()
+                source_path = str(body.get("source_path") or "")
+                if mux_container in ("mkv", "mp4") and source_path and Path(source_path).exists():
+                    preferred_sub = next(
+                        (p for p in written if p.suffix.lower() in (".ass", ".srt") and (mux_container == "mkv" or p.suffix.lower() == ".srt")),
+                        written[0],
+                    )
+                    mux_out = out_dir / f"{stem}_subtitled.{mux_container}"
+                    mux_softsub(Path(source_path), preferred_sub, mux_out, metadata=meta)
+                    outputs.append(str(mux_out))
+
+                self._send_json({"outputs": outputs, "qa": qa})
+
+            elif path == "/api/cache/clean":
+                action = str(body.get("action", "all_cache"))
+                if action == "job":
+                    res = clean_job_cache(
+                        str(body["job_id"]),
+                        cache_root=CACHE_DIR,
+                        audio_only=bool(body.get("audio_only", False)),
+                    )
+                elif action == "audio_only":
+                    res = clean_all_cache(cache_root=CACHE_DIR, audio_only=True)
+                elif action == "all_cache":
+                    res = clean_all_cache(cache_root=CACHE_DIR, audio_only=False)
+                elif action == "models":
+                    res = clean_models_and_pip(include_models=True, include_pip_cache=True)
+                else:
+                    self._send_json({"error": f"Unknown clean action: {action}"}, status=400)
+                    return
+                self._send_json(
+                    {
+                        "cleaned": res,
+                        "storage": storage_summary(),
+                        "cached_jobs": list_cached_jobs(CACHE_DIR),
+                    }
+                )
+            else:
+                self._send_json({"error": "Not found"}, status=404)
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=500)
+
+
+def launch_gui(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+    configure_portable_env()
+    server = ThreadingHTTPServer((host, port), SubgenHandler)
+    url = f"http://{host}:{port}/"
+    print(f"Subgen Studio running at {url}")
+    print(f"Portable runtime folder: {PROJECT_ROOT / '_runtime'}")
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down Subgen Studio...")
+    finally:
+        server.server_close()

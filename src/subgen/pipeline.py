@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from subgen.asr.align import align_known_lyrics
+from subgen.asr.transcribe import transcribe_audio
+from subgen.asr.vad import detect_speech_windows
+from subgen.config import SubgenConfig
+from subgen.export.ass import write_ass
+from subgen.export.json_io import write_json
+from subgen.export.lrc import write_lrc
+from subgen.export.metadata import ReleaseMetadata
+from subgen.export.srt import write_srt
+from subgen.export.vtt import write_vtt
+from subgen.media.ingest import extract_wav, probe_media
+from subgen.media.separate import separate_vocals
+from subgen.post.filter import filter_segments
+from subgen.post.qa import build_qa_report
+from subgen.post.segment import Cue, build_cues
+from subgen.utils.cache import StageCache, file_fingerprint
+
+ProgressCallback = Callable[[str, int, str], None]
+
+
+def export_cues(
+    cues: list[Cue],
+    out_dir: Path,
+    stem: str,
+    formats: list[str],
+    qa: dict[str, Any] | None = None,
+    metadata: ReleaseMetadata | None = None,
+) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for fmt in formats:
+        f = fmt.lower().strip()
+        if f == "srt":
+            written.append(write_srt(cues, out_dir / f"{stem}.srt"))
+        elif f == "vtt":
+            written.append(write_vtt(cues, out_dir / f"{stem}.vtt", metadata=metadata))
+        elif f == "ass":
+            written.append(write_ass(cues, out_dir / f"{stem}.ass", metadata=metadata))
+        elif f == "lrc":
+            written.append(write_lrc(cues, out_dir / f"{stem}.lrc", metadata=metadata))
+        elif f == "json":
+            written.append(write_json(cues, out_dir / f"{stem}.json", qa=qa, metadata=metadata))
+        else:
+            raise ValueError(f"Unsupported export format: {fmt}")
+    return written
+
+
+def cues_from_dicts(items: list[dict[str, Any]]) -> list[Cue]:
+    cues: list[Cue] = []
+    for i, item in enumerate(items, start=1):
+        start = round(max(0.0, float(item.get("start", 0.0))), 3)
+        end = round(max(start + 0.1, float(item.get("end", start + 1.0))), 3)
+        cues.append(
+            Cue(
+                index=i,
+                start=start,
+                end=end,
+                text=str(item.get("text", "")).strip(),
+                words=list(item.get("words") or []),
+            )
+        )
+    return cues
+
+
+def run_post_and_export(
+    transcript: dict[str, Any],
+    cfg: SubgenConfig,
+    out_dir: Path,
+    stem: str,
+    cache: StageCache | None = None,
+    metadata: ReleaseMetadata | None = None,
+) -> dict[str, Any]:
+    raw_segments = transcript.get("segments", [])
+    kept, dropped = filter_segments(raw_segments, cfg)
+    cues = build_cues(kept, cfg)
+    qa = build_qa_report(cues, dropped, cfg)
+
+    if cache is not None:
+        cache.write_json("filtered_dropped.json", dropped)
+        cache.write_json("qa_report.json", qa)
+        cache.write_json("edited_cues.json", [asdict(c) for c in cues])
+
+    written = export_cues(cues, out_dir, stem, cfg.formats, qa=qa, metadata=metadata)
+    return {
+        "cues_count": len(cues),
+        "cues": [asdict(c) for c in cues],
+        "dropped": len(dropped),
+        "qa": qa,
+        "language": transcript.get("language", cfg.language),
+        "outputs": [str(p) for p in written],
+    }
+
+
+def run_pipeline(
+    input_path: Path,
+    cfg: SubgenConfig,
+    out_dir: Path | None = None,
+    lyrics_path: Path | None = None,
+    metadata: ReleaseMetadata | None = None,
+    force: bool = False,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    def _report(stage: str, pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(stage, pct, msg)
+
+    input_path = input_path.resolve()
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input not found: {input_path}")
+
+    job_id = file_fingerprint(input_path)
+    cache = StageCache(Path(cfg.cache_dir), job_id)
+    target_dir = (out_dir or input_path.parent).resolve()
+
+    # Stage 1: Probe & extract WAV
+    _report("ingest", 10, f"Probing & extracting audio from {input_path.name}...")
+    if force or not cache.exists("media_info.json"):
+        info = probe_media(input_path)
+        cache.write_json("media_info.json", info.__dict__)
+    else:
+        info = cache.read_json("media_info.json")
+
+    raw_wav = cache.path("audio_16k.wav")
+    if force or not cache.exists("audio_16k.wav"):
+        extract_wav(input_path, raw_wav, sample_rate=16000, channels=1)
+
+    # Stage 2: Optional vocal separation
+    asr_wav = raw_wav
+    if cfg.separate_vocals and cfg.separator != "none":
+        _report("separate", 28, f"Isolating vocals ({cfg.separator})...")
+        sep_dir = cache.path("separated")
+        sep_marker = cache.path("vocals_path.txt")
+        if not force and sep_marker.exists():
+            candidate = Path(sep_marker.read_text(encoding="utf-8").strip())
+            if candidate.exists():
+                asr_wav = candidate
+        else:
+            asr_wav = separate_vocals(
+                raw_wav,
+                sep_dir,
+                separator=cfg.separator,
+                demucs_model=cfg.demucs_model,
+                shifts=cfg.demucs_shifts,
+            )
+            sep_marker.write_text(str(asr_wav), encoding="utf-8")
+
+    # Stage 3: Optional VAD metadata
+    if cfg.use_vad and (force or not cache.exists("vad_segments.json")):
+        _report("vad", 40, "Checking speech/vocal activity windows...")
+        windows = detect_speech_windows(
+            asr_wav,
+            threshold=cfg.vad_threshold,
+            min_speech_ms=cfg.vad_min_speech_ms,
+            min_silence_ms=cfg.vad_min_silence_ms,
+            pad_ms=cfg.vad_pad_ms,
+        )
+        cache.write_json("vad_segments.json", windows)
+
+    # Stage 4: Transcription or known-lyrics alignment
+    transcript_name = "transcript_aligned.json" if lyrics_path else "transcript_raw.json"
+    if force or not cache.exists(transcript_name):
+        if lyrics_path is not None:
+            _report("align", 55, "Running forced alignment against known lyrics...")
+            transcript = align_known_lyrics(asr_wav, lyrics_path, language=cfg.language)
+        else:
+            _report("transcribe", 55, f"Running Whisper ({cfg.model_size}, {cfg.language})...")
+            transcript = transcribe_audio(asr_wav, cfg)
+        cache.write_json(transcript_name, transcript)
+    else:
+        _report("transcribe", 75, "Reusing cached transcript...")
+        transcript = cache.read_json(transcript_name)
+
+    # Stage 5 & 6: Filter, segment, QA, export
+    _report("post", 90, "Filtering hallucinations, segmenting lines, and exporting...")
+    result = run_post_and_export(transcript, cfg, target_dir, input_path.stem, cache=cache, metadata=metadata)
+    result["job_id"] = job_id
+    result["source_path"] = str(input_path)
+    result["cache_dir"] = str(cache.dir.resolve())
+    _report("done", 100, f"Finished: {result['cues_count']} cues generated.")
+    return result

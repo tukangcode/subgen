@@ -1,0 +1,41 @@
+# Default preset for songs, orchestral vocals, MVs, and karaoke.
+mode: music
+model_size: small       # singing benefits from small+; use medium/large-v3-turbo on GPU
+compute_type: int8
+language: auto
+beam_size: 5
+
+# Vocal separation is critical for music to cut drums/bass/orchestra
+separate_vocals: true
+separator: demucs       # falls back to ffmpeg_bandpass if demucs is not installed
+demucs_model: htdemucs
+demucs_shifts: 0        # 0 = fastest on CPU; 1-2 = higher quality
+
+# Softer VAD so quiet/held singing notes aren't clipped
+use_vad: true
+vad_threshold: 0.35
+vad_min_speech_ms: 150
+vad_min_silence_ms: 700
+vad_pad_ms: 350
+
+# Hallucination & confidence guardrails (slightly more tolerant for singing)
+no_speech_prob_max: 0.75
+avg_logprob_min: -1.4
+compression_ratio_max: 2.6
+dedupe_repeat_min: 4
+
+# Lyric-friendly readability rules
+max_cpl: 48
+max_lines: 2
+max_cps: 20.0
+min_duration_s: 0.8
+max_duration_s: 7.5
+min_gap_ms: 40
+max_pause_break_s: 0.5
+
+# Default exports
+formats:
+  - srt
+  - ass
+  - lrc
+  - json

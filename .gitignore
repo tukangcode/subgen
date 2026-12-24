@@ -1,0 +1,18 @@
+# Single-folder portable runtime (never commit dependencies, models, or caches)
+_runtime/
+.subgen_cache/
+
+# Generated exports & build artifacts
+output/
+dist/
+build/
+*.egg-info/
+
+# Python / OS / IDE
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

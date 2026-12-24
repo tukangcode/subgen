@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Subgen Studio — Video & Music Subtitle Workbench</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">SG</div>
+      <div>
+        <h1>Subgen Studio</h1>
+        <p class="subtitle">Portable Video &amp; Music Subtitle Workbench</p>
+      </div>
+    </div>
+    <div id="hwBadge" class="hw-badge">Checking hardware...</div>
+  </header>
+
+  <nav class="stepper" id="stepper">
+    <button class="step active" data-tab="generate"><span class="num">1</span> Input &amp; Generate</button>
+    <button class="step" data-tab="lyrics"><span class="num">2</span> Lyrics Compare</button>
+    <button class="step" data-tab="editor"><span class="num">3</span> Manual Editor</button>
+    <button class="step" data-tab="release"><span class="num">4</span> Metadata &amp; Release</button>
+    <button class="step" data-tab="storage"><span class="num">5</span> Storage, Cache &amp; Guide</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: INPUT & GENERATE -->
+    <section class="panel active" id="tab-generate">
+      <div class="grid-2">
+        <div class="card">
+          <h2>1. Select Media File</h2>
+          <p class="hint">Pick a video or song from your drive, or choose from detected files below.</p>
+          <div class="row">
+            <input id="inputPath" type="text" placeholder="E:\The Poor Man's Soup.mp4" />
+            <button class="btn secondary" id="btnBrowseMedia">Browse...</button>
+          </div>
+          <label class="label-sm">Quick-pick nearby media</label>
+          <div id="nearbyMedia" class="chip-list"></div>
+
+          <hr class="sep" />
+          <h3>Content Preset</h3>
+          <div class="preset-cards">
+            <label class="preset-card">
+              <input type="radio" name="mode" value="speech" checked />
+              <div>
+                <strong>Speech / Video</strong>
+                <span>Podcasts, vlogs, tutorials. Fast VAD, no heavy stem separation.</span>
+              </div>
+            </label>
+            <label class="preset-card">
+              <input type="radio" name="mode" value="music" />
+              <div>
+                <strong>Music / Vocals</strong>
+                <span>Songs, MVs, orchestral vocals. Vocal isolation + softer VAD + karaoke tags.</span>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>2. Pipeline Options</h2>
+          <div class="form-grid">
+            <div>
+              <label>Whisper Model <span class="muted">(saved in _runtime/models)</span></label>
+              <select id="modelSize">
+                <option value="tiny">tiny (~75 MB) — Fastest on CPU</option>
+                <option value="base" selected>base (~145 MB) — Balanced CPU Speech</option>
+                <option value="small">small (~465 MB) — Better Music / Multilingual</option>
+                <option value="medium">medium (~1.5 GB) — High Accuracy (slow on 2-core CPU)</option>
+                <option value="large-v3-turbo">large-v3-turbo (~1.6 GB) — Best Multilingual</option>
+              </select>
+            </div>
+            <div>
+              <label>Language</label>
+              <select id="language">
+                <option value="auto">Auto-detect</option>
+                <option value="en">English (en)</option>
+                <option value="id">Indonesian (id)</option>
+                <option value="ja">Japanese (ja)</option>
+                <option value="ru">Russian (ru)</option>
+                <option value="zh">Chinese (zh)</option>
+                <option value="ko">Korean (ko)</option>
+                <option value="es">Spanish (es)</option>
+                <option value="fr">French (fr)</option>
+                <option value="de">German (de)</option>
+              </select>
+            </div>
+            <div>
+              <label>Vocal Isolation</label>
+              <select id="separator">
+                <option value="none">None (fastest)</option>
+                <option value="ffmpeg_bandpass">FFmpeg Vocal Bandpass (fast CPU)</option>
+                <option value="demucs">Demucs Neural Isolation (best for music)</option>
+              </select>
+            </div>
+            <div>
+              <label>VAD Silence Gating</label>
+              <select id="useVad">
+                <option value="true" selected>Enabled (prevents hallucinations)</option>
+                <option value="false">Disabled</option>
+              </select>
+            </div>
+            <div>
+              <label>Max Chars / Line (CPL)</label>
+              <input id="maxCpl" type="number" value="42" min="20" max="80" />
+            </div>
+            <div>
+              <label>Max Chars / Sec (CPS)</label>
+              <input id="maxCps" type="number" value="18" min="8" max="35" step="0.5" />
+            </div>
+          </div>
+
+          <label>Optional Whisper Prompt / Glossary / Chorus Hint</label>
+          <textarea id="initialPrompt" rows="2" placeholder="Names, technical terms, or known chorus words to reduce mishearings..."></textarea>
+
+          <div class="row between mt-12">
+            <label class="checkbox"><input type="checkbox" id="forceRerun" /> Ignore cache (force full re-run)</label>
+            <button class="btn primary" id="btnRun">▶ Generate Subtitles</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row between">
+          <h3>Pipeline Progress</h3>
+          <span id="jobStage" class="pill">Idle</span>
+        </div>
+        <div class="progress-track"><div id="jobBar" class="progress-bar" style="width:0%"></div></div>
+        <p id="jobMessage" class="hint">Select a file and click Generate Subtitles, or load a cached job below.</p>
+        <pre id="jobLogs" class="log-box"></pre>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row between">
+          <h3>Resume from Cached Jobs</h3>
+          <button class="btn small secondary" id="btnRefreshJobs">Refresh</button>
+        </div>
+        <div id="cachedJobsQuick" class="job-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: LYRICS COMPARE -->
+    <section class="panel" id="tab-lyrics">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Find Lyrics Online (LRCLIB)</h2>
+          <p class="hint">Free, no-API-key database of synced (.lrc) and plain song lyrics across languages.</p>
+          <div class="row">
+            <input id="lyricsQuery" type="text" placeholder="Song title or artist..." />
+            <button class="btn primary" id="btnSearchLyrics">Search Online</button>
+          </div>
+          <div class="row mt-8">
+            <input id="lyricsTrack" type="text" placeholder="Track name (optional)" />
+            <input id="lyricsArtist" type="text" placeholder="Artist (optional)" />
+          </div>
+          <div id="lyricsResults" class="search-results mt-12"></div>
+        </div>
+
+        <div class="card">
+          <div class="row between">
+            <h2>Reference Lyrics (Online or Pasted)</h2>
+            <span id="lyricsSourceBadge" class="pill">Empty</span>
+          </div>
+          <textarea id="referenceLyrics" rows="12" placeholder="Paste official lyrics or .lrc synced text here, or select a search result on the left..."></textarea>
+          <div class="btn-group mt-12">
+            <button class="btn primary" id="btnCompareLyrics">Compare vs Generated</button>
+            <button class="btn secondary" id="btnAdoptLrc">Adopt Synced LRC Timings</button>
+            <button class="btn secondary" id="btnMapLyrics">Map Clean Text to Current Timings</button>
+            <button class="btn ghost" id="btnSendToPrompt">Send as Whisper Hint</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row between">
+          <h3>Side-by-Side Comparison</h3>
+          <span id="diffSummary" class="pill">No comparison yet</span>
+        </div>
+        <div class="table-wrap">
+          <table class="diff-table">
+            <thead>
+              <tr><th>Status</th><th>#</th><th>Generated Subtitles</th><th>#</th><th>Reference Lyrics</th></tr>
+            </thead>
+            <tbody id="diffBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: MANUAL EDITOR -->
+    <section class="panel" id="tab-editor">
+      <div class="editor-layout">
+        <div class="card player-card">
+          <div class="row between">
+            <h2>Media Preview</h2>
+            <div class="row">
+              <label class="muted">Speed:</label>
+              <select id="playbackRate" class="compact">
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+              </select>
+            </div>
+          </div>
+          <div class="video-stage">
+            <video id="mediaPlayer" controls preload="metadata"></video>
+            <div id="subtitleOverlay" class="sub-overlay"></div>
+          </div>
+          <div class="row between mt-8">
+            <span id="playheadReadout" class="mono">00:00.000</span>
+            <div class="btn-group">
+              <button class="btn small secondary" id="btnAddCueHere">+ Add Cue at Playhead</button>
+              <button class="btn small secondary" id="btnSaveEdits">Save Edits</button>
+              <button class="btn small secondary" id="btnRunQa">Re-check QA</button>
+            </div>
+          </div>
+
+          <hr class="sep" />
+          <div class="toolbar-grid">
+            <div>
+              <label class="label-sm">Global Time Shift (all cues)</label>
+              <div class="btn-group">
+                <button class="btn small ghost" data-shift="-0.5">-500ms</button>
+                <button class="btn small ghost" data-shift="-0.1">-100ms</button>
+                <button class="btn small ghost" data-shift="0.1">+100ms</button>
+                <button class="btn small ghost" data-shift="0.5">+500ms</button>
+              </div>
+            </div>
+            <div>
+              <label class="label-sm">Find &amp; Replace in Subtitles</label>
+              <div class="row">
+                <input id="findText" type="text" placeholder="Find..." />
+                <input id="replaceText" type="text" placeholder="Replace..." />
+                <button class="btn small secondary" id="btnFindReplace">Replace All</button>
+              </div>
+            </div>
+          </div>
+          <div id="qaBanner" class="qa-banner mt-12">No cues loaded yet.</div>
+        </div>
+
+        <div class="card cues-card">
+          <div class="row between">
+            <h2>Subtitle Cues (<span id="cueCount">0</span>)</h2>
+            <div class="btn-group">
+              <button class="btn small ghost" id="btnUndo">↶ Undo</button>
+              <button class="btn small primary" id="btnGoRelease">Next: Metadata &amp; Release →</button>
+            </div>
+          </div>
+          <div class="table-wrap cues-scroll">
+            <table class="cue-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Start (s)</th>
+                  <th>End (s)</th>
+                  <th>Metrics</th>
+                  <th>Subtitle Text</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="cueBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: METADATA & RELEASE -->
+    <section class="panel" id="tab-release">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Final Release Metadata</h2>
+          <p class="hint">Embedded into .ass headers, .lrc tags, .vtt NOTE blocks, .json, and optional softsub video mux.</p>
+          <div class="form-grid">
+            <div><label>Title</label><input id="metaTitle" type="text" placeholder="Song or Video Title" /></div>
+            <div><label>Artist / Creator</label><input id="metaArtist" type="text" placeholder="Artist, Channel, or Composer" /></div>
+            <div><label>Album / Series</label><input id="metaAlbum" type="text" placeholder="Album or Series" /></div>
+            <div><label>Language Code</label><input id="metaLanguage" type="text" value="und" placeholder="en, ja, ru, id" /></div>
+            <div><label>Year</label><input id="metaYear" type="text" placeholder="2026" /></div>
+            <div><label>Subber / Author</label><input id="metaAuthor" type="text" placeholder="Your name or handle" /></div>
+            <div><label>Translator</label><input id="metaTranslator" type="text" placeholder="Optional translator credit" /></div>
+            <div><label>Version</label><input id="metaVersion" type="text" value="1.0" /></div>
+            <div><label>License</label><input id="metaLicense" type="text" placeholder="e.g. CC-BY-4.0 or Personal" /></div>
+          </div>
+          <label>Release Notes / Comment</label>
+          <textarea id="metaComment" rows="2" placeholder="Timing notes, source version, lyrics reference..."></textarea>
+        </div>
+
+        <div class="card">
+          <h2>ASS Style &amp; Export Package</h2>
+          <div class="form-grid">
+            <div><label>Font Name</label><input id="styleFont" type="text" value="Arial" /></div>
+            <div><label>Font Size</label><input id="styleSize" type="number" value="58" min="18" max="120" /></div>
+            <div><label>Primary Color</label><input id="stylePrimary" type="color" value="#ffffff" /></div>
+            <div><label>Karaoke Highlight</label><input id="styleSecondary" type="color" value="#ffff00" /></div>
+            <div><label>Outline Color</label><input id="styleOutline" type="color" value="#000000" /></div>
+            <div>
+              <label>Alignment</label>
+              <select id="styleAlignment">
+                <option value="2" selected>Bottom Center</option>
+                <option value="8">Top Center</option>
+                <option value="5">Middle Center</option>
+              </select>
+            </div>
+          </div>
+          <label class="checkbox mt-8"><input type="checkbox" id="styleKaraoke" checked /> Include word-level Karaoke (\k) timing in .ass when available</label>
+
+          <hr class="sep" />
+          <h3>Output Files</h3>
+          <div class="row">
+            <input id="exportDir" type="text" placeholder="E:\subgen\output" />
+            <button class="btn small secondary" id="btnBrowseOut">Browse...</button>
+          </div>
+          <label class="mt-8">Filename Stem</label>
+          <input id="exportStem" type="text" placeholder="my_release_name" />
+
+          <div class="format-checks mt-12">
+            <label class="checkbox"><input type="checkbox" class="fmt-cb" value="srt" checked /> .SRT</label>
+            <label class="checkbox"><input type="checkbox" class="fmt-cb" value="vtt" checked /> .VTT</label>
+            <label class="checkbox"><input type="checkbox" class="fmt-cb" value="ass" checked /> .ASS</label>
+            <label class="checkbox"><input type="checkbox" class="fmt-cb" value="lrc" checked /> .LRC</label>
+            <label class="checkbox"><input type="checkbox" class="fmt-cb" value="json" checked /> .JSON</label>
+          </div>
+
+          <label class="mt-12">Optional Lossless Video Mux (Softsub + Container Metadata)</label>
+          <select id="muxContainer">
+            <option value="none" selected>Subtitles only (no video mux)</option>
+            <option value="mkv">Mux into .MKV (keeps ASS styling + metadata, no re-encode)</option>
+            <option value="mp4">Mux into .MP4 (mov_text softsub + metadata, no re-encode)</option>
+          </select>
+
+          <div class="mt-16">
+            <button class="btn primary full" id="btnExportRelease">📦 Export Final Release Package</button>
+          </div>
+          <div id="exportResult" class="export-result mt-12"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: STORAGE, CACHE & GUIDE -->
+    <section class="panel" id="tab-storage">
+      <div class="grid-2">
+        <div class="card">
+          <div class="row between">
+            <h2>Portable Runtime &amp; Storage</h2>
+            <button class="btn small secondary" id="btnRefreshStorage">Refresh</button>
+          </div>
+          <p class="hint">All dependencies, downloaded AI models, tools, and caches stay strictly inside <code>_runtime/</code>. Delete <code>_runtime/</code> (or the entire <code>subgen</code> folder) anytime to remove everything cleanly.</p>
+          <div id="storageCards" class="storage-grid"></div>
+
+          <h3 class="mt-16">Downloaded Models</h3>
+          <div id="modelsList" class="job-list"></div>
+
+          <h3 class="mt-16">Clean Cache &amp; Disk Space</h3>
+          <div class="btn-group">
+            <button class="btn secondary" id="btnCleanAudio">Clean Heavy Audio WAVs (Keep Transcripts)</button>
+            <button class="btn danger" id="btnCleanAllCache">Clean All Stage Cache</button>
+            <button class="btn danger" id="btnCleanModels">Delete Downloaded Models &amp; Pip Cache</button>
+          </div>
+          <div id="cleanStatus" class="hint mt-8"></div>
+        </div>
+
+        <div class="card">
+          <h2>Backends &amp; One-Click Portable Installer</h2>
+          <p class="hint">Installs strictly into this folder's portable environment without touching your system Python or C:\ cache.</p>
+          <div id="backendBadges" class="chip-list"></div>
+          <div class="btn-group mt-12">
+            <button class="btn primary" data-install="asr">Install ASR (faster-whisper)</button>
+            <button class="btn secondary" data-install="music">Install Music Separator (demucs + torch)</button>
+            <button class="btn secondary" data-install="align">Install Known-Lyrics Aligner (stable-ts)</button>
+          </div>
+          <pre id="installLogs" class="log-box mt-12"></pre>
+
+          <h3 class="mt-16">Cached Jobs</h3>
+          <div id="storageJobs" class="job-list"></div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <h2>User Guide &amp; Notes (GUIDE.md)</h2>
+        <pre id="guideContent" class="guide-box">Loading guide...</pre>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
