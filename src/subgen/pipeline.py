@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -98,6 +100,11 @@ def run_post_and_export(
     }
 
 
+def _config_hash(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
 def run_pipeline(
     input_path: Path,
     cfg: SubgenConfig,
@@ -131,17 +138,31 @@ def run_pipeline(
     if force or not cache.exists("audio_16k.wav"):
         extract_wav(input_path, raw_wav, sample_rate=16000, channels=1)
 
-    # Stage 2: Optional vocal separation
+    # Stage 2: Optional vocal separation (config-aware cache)
     asr_wav = raw_wav
+    sep_key = _config_hash(
+        {
+            "separate_vocals": cfg.separate_vocals,
+            "separator": cfg.separator,
+            "demucs_model": cfg.demucs_model,
+            "demucs_shifts": cfg.demucs_shifts,
+        }
+    )
     if cfg.separate_vocals and cfg.separator != "none":
         _report("separate", 28, f"Isolating vocals ({cfg.separator})...")
         sep_dir = cache.path("separated")
-        sep_marker = cache.path("vocals_path.txt")
-        if not force and sep_marker.exists():
-            candidate = Path(sep_marker.read_text(encoding="utf-8").strip())
-            if candidate.exists():
-                asr_wav = candidate
-        else:
+        sep_meta_name = "sep_meta.json"
+        reused_sep = False
+        if not force and cache.exists(sep_meta_name):
+            try:
+                sep_meta = cache.read_json(sep_meta_name)
+                cand = Path(str(sep_meta.get("vocals_path", "")))
+                if sep_meta.get("sep_key") == sep_key and cand.exists():
+                    asr_wav = cand
+                    reused_sep = True
+            except Exception:
+                pass
+        if not reused_sep:
             asr_wav = separate_vocals(
                 raw_wav,
                 sep_dir,
@@ -149,7 +170,8 @@ def run_pipeline(
                 demucs_model=cfg.demucs_model,
                 shifts=cfg.demucs_shifts,
             )
-            sep_marker.write_text(str(asr_wav), encoding="utf-8")
+            cache.write_json(sep_meta_name, {"sep_key": sep_key, "vocals_path": str(asr_wav)})
+            cache.path("vocals_path.txt").write_text(str(asr_wav), encoding="utf-8")
 
     # Stage 3: Optional VAD metadata
     if cfg.use_vad and (force or not cache.exists("vad_segments.json")):
@@ -163,9 +185,34 @@ def run_pipeline(
         )
         cache.write_json("vad_segments.json", windows)
 
-    # Stage 4: Transcription or known-lyrics alignment
+    # Stage 4: Transcription or known-lyrics alignment (config-aware cache!)
+    asr_key = _config_hash(
+        {
+            "model_size": cfg.model_size,
+            "language": cfg.language,
+            "asr_backend": cfg.asr_backend,
+            "speed_profile": cfg.speed_profile,
+            "beam_size": cfg.beam_size,
+            "best_of": cfg.best_of,
+            "word_timestamps": cfg.word_timestamps,
+            "use_vad": cfg.use_vad,
+            "vad_threshold": cfg.vad_threshold,
+            "sep_key": sep_key,
+            "initial_prompt": cfg.initial_prompt or "",
+            "lyrics_path": str(lyrics_path.resolve()) if lyrics_path else "",
+        }
+    )
     transcript_name = "transcript_aligned.json" if lyrics_path else "transcript_raw.json"
-    if force or not cache.exists(transcript_name):
+    cached_transcript: dict[str, Any] | None = None
+    if not force and cache.exists(transcript_name):
+        try:
+            cand_tr = cache.read_json(transcript_name)
+            if cand_tr.get("asr_key") == asr_key and len(cand_tr.get("segments", [])) > 0:
+                cached_transcript = cand_tr
+        except Exception:
+            cached_transcript = None
+
+    if cached_transcript is None:
         if lyrics_path is not None:
             _report("align", 55, "Running forced alignment against known lyrics...")
             transcript = align_known_lyrics(asr_wav, lyrics_path, language=cfg.language)
@@ -173,17 +220,18 @@ def run_pipeline(
             _report(
                 "transcribe",
                 55,
-                f"Running Whisper ({cfg.model_size}, {cfg.language}, speed={cfg.speed_profile}, beam={cfg.beam_size})...",
+                f"Running Whisper ({cfg.model_size}, {cfg.language}, speed={cfg.speed_profile}, beam={cfg.beam_size}, vad={cfg.use_vad})...",
             )
             transcript = transcribe_audio(
                 asr_wav,
                 cfg,
                 progress_cb=lambda p, m: _report("transcribe", p, m),
             )
+        transcript["asr_key"] = asr_key
         cache.write_json(transcript_name, transcript)
     else:
-        _report("transcribe", 75, "Reusing cached transcript...")
-        transcript = cache.read_json(transcript_name)
+        _report("transcribe", 75, "Reusing cached transcript (exact settings match)...")
+        transcript = cached_transcript
 
     # Stage 5 & 6: Filter, segment, QA, export
     _report("post", 90, "Filtering hallucinations, segmenting lines, and exporting...")

@@ -13,6 +13,8 @@ _PHANTOM_PATTERNS = [
     re.compile(r"^(music|applause|laughter|♪|\s)+$", re.I),
 ]
 
+_LOW_CONF_PHANTOMS = re.compile(r"^(thank(s| you)[.!]*|bye[.!]*|you[.!]*)$", re.I)
+
 
 def _is_phantom(text: str) -> bool:
     cleaned = text.strip()
@@ -41,6 +43,8 @@ def filter_segments(
         reason: str | None = None
         if _is_phantom(text):
             reason = "phantom_text"
+        elif _LOW_CONF_PHANTOMS.match(text) and no_speech > 0.6 and avg_logprob < -0.7:
+            reason = "phantom_low_conf"
         elif no_speech > cfg.no_speech_prob_max and avg_logprob < cfg.avg_logprob_min:
             reason = "high_no_speech_low_conf"
         elif comp_ratio > cfg.compression_ratio_max:

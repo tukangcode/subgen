@@ -254,14 +254,19 @@ def transcribe_audio(
 
     segments, info = _run_decode(cfg.use_vad)
 
-    # Smart fallback: Silero VAD rejects singing/music tracks -> retry once without VAD
-    if not segments and cfg.use_vad and len(audio_array) > 48000 and float(abs(audio_array).max()) > 0.01:
+    # Smart fallback: Silero VAD often rejects singing/music or keeps only 1-2s of noise
+    total_audio_s = len(audio_array) / 16000.0
+    spoken_s = sum(max(0.0, float(s["end"]) - float(s["start"])) for s in segments)
+    vad_too_sparse = (not segments) or (total_audio_s > 20.0 and len(segments) <= 2 and spoken_s < 4.0)
+    if cfg.use_vad and vad_too_sparse and total_audio_s > 3.0 and float(abs(audio_array).max()) > 0.01:
         if progress_cb:
             progress_cb(
                 60,
-                "VAD filtered all audio (likely music/singing) — retrying without VAD...",
+                f"VAD kept almost no audio ({spoken_s:.1f}s / {total_audio_s:.0f}s — likely music/singing) — retrying without VAD...",
             )
-        segments, info = _run_decode(False)
+        retry_segs, retry_info = _run_decode(False)
+        if len(retry_segs) > len(segments):
+            segments, info = retry_segs, retry_info
 
     return {
         "language": info.language,
