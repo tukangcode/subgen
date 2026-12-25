@@ -100,7 +100,7 @@ def list_saved_models() -> list[dict[str, Any]]:
     hub_dir = HF_DIR / "hub"
     if hub_dir.exists():
         for p in sorted(hub_dir.iterdir()):
-            if p.is_dir():
+            if p.is_dir() and not p.name.startswith("."):
                 size = dir_size_bytes(p)
                 items.append(
                     {

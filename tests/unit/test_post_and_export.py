@@ -227,3 +227,20 @@ def test_wav_loader_bypasses_pyav(tmp_path: Path):
     assert len(arr) == 1600
 
 
+def test_filter_drops_low_conf_thank_you_and_cache_hash_changes():
+    from subgen.pipeline import _config_hash
+
+    cfg = SubgenConfig.from_preset("speech")
+    kept, dropped = filter_segments(
+        [{"text": "Thank you.", "no_speech_prob": 0.75, "avg_logprob": -0.97, "compression_ratio": 0.6}],
+        cfg,
+    )
+    assert kept == []
+    assert dropped[0]["drop_reason"] == "phantom_low_conf"
+
+    h1 = _config_hash({"model_size": "tiny", "use_vad": True})
+    h2 = _config_hash({"model_size": "small", "use_vad": False})
+    assert h1 != h2
+
+
+
