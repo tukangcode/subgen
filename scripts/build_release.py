@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "subgen"
 DIST = ROOT / "dist"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 COMMON_FILES = [
     "pyproject.toml",

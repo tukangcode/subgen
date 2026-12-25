@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subgen"
-version = "0.2.0"
+version = "0.2.1"
 description = "Portable stage-cached video & music subtitle workbench (GUI + TUI + Termux)"
 requires-python = ">=3.10"
 readme = "README.md"

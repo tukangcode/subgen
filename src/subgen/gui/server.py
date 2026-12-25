@@ -84,6 +84,15 @@ class _TaskManager:
                 overrides = {
                     "model_size": payload.get("model_size"),
                     "language": payload.get("language"),
+                    "speed_profile": payload.get("speed_profile"),
+                    "asr_backend": payload.get("asr_backend"),
+                    "compute_type": payload.get("compute_type"),
+                    "beam_size": int(payload["beam_size"]) if payload.get("beam_size") else None,
+                    "word_timestamps": (
+                        bool(payload["word_timestamps"])
+                        if "word_timestamps" in payload and payload["word_timestamps"] is not None
+                        else None
+                    ),
                     "separator": payload.get("separator"),
                     "separate_vocals": bool(payload.get("separator") not in (None, "", "none")),
                     "use_vad": bool(payload.get("use_vad", True)),
@@ -501,15 +510,42 @@ class SubgenHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(exc)}, status=500)
 
 
+def _open_url_safely(url: str) -> None:
+    import os
+
+    if os.name == "nt":
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]
+            return
+        except Exception:
+            pass
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def launch_gui(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
     configure_portable_env()
-    server = ThreadingHTTPServer((host, port), SubgenHandler)
-    url = f"http://{host}:{port}/"
-    print(f"Subgen Studio running at {url}")
-    print(f"Portable runtime folder: {PROJECT_ROOT / '_runtime'}")
-    print("Press Ctrl+C to stop.")
+    server: ThreadingHTTPServer | None = None
+    bound_port = port
+    for candidate in range(port, port + 20):
+        try:
+            server = ThreadingHTTPServer((host, candidate), SubgenHandler)
+            bound_port = candidate
+            break
+        except OSError:
+            continue
+    if server is None:
+        server = ThreadingHTTPServer((host, 0), SubgenHandler)
+        bound_port = int(server.server_address[1])
+
+    url = f"http://{host}:{bound_port}/"
+    print(f"Subgen Studio running at {url}", flush=True)
+    print(f"Portable runtime folder: {PROJECT_ROOT / '_runtime'}", flush=True)
+    print("Keep this window open while using the browser UI. Press Ctrl+C to stop.", flush=True)
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.6, lambda: _open_url_safely(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

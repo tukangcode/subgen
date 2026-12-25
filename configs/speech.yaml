@@ -1,9 +1,13 @@
 # Default preset for spoken video, podcasts, tutorials, and dialogue.
 mode: speech
-model_size: base        # base / small are practical on 2-core CPU; use medium/large-v3-turbo on GPU
+model_size: base        # tiny/base/distil-small.en are practical on 2-core CPU
 compute_type: int8      # auto-switches to float16 if CUDA is available
 language: auto          # auto, en, ru, ja, id, zh, etc.
-beam_size: 5
+asr_backend: auto
+speed_profile: fast     # ultra_fast | fast | accurate
+beam_size: 1
+best_of: 1
+word_timestamps: true
 
 # Vocal separation (usually unnecessary for clean speech)
 separate_vocals: false

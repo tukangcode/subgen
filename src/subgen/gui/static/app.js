@@ -59,19 +59,45 @@ function setSourceMedia(filePath) {
 }
 
 // Preset auto-fill
+function applySpeedUi(profile) {
+  $("speedProfile").value = profile;
+  if (profile === "ultra_fast") {
+    $("beamSize").value = "1";
+    $("wordTimestamps").value = "false";
+  } else if (profile === "fast") {
+    $("beamSize").value = "1";
+    $("wordTimestamps").value = "true";
+  } else {
+    $("beamSize").value = "5";
+    $("wordTimestamps").value = "true";
+  }
+}
+
+$("speedProfile").addEventListener("change", (e) => applySpeedUi(e.target.value));
+
 document.querySelectorAll('input[name="mode"]').forEach((r) => {
   r.addEventListener("change", () => {
     state.mode = r.value;
-    if (r.value === "music") {
+    if (r.value === "fast") {
+      $("modelSize").value = "tiny";
+      $("separator").value = "none";
+      $("maxCpl").value = "42";
+      $("maxCps").value = "19";
+      applySpeedUi("ultra_fast");
+    } else if (r.value === "music") {
       $("modelSize").value = "small";
-      $("separator").value = "demucs";
+      $("separator").value = "ffmpeg_bandpass";
+      $("useVad").value = "false";
       $("maxCpl").value = "48";
       $("maxCps").value = "20";
+      applySpeedUi("fast");
     } else {
       $("modelSize").value = "base";
       $("separator").value = "none";
+      $("useVad").value = "true";
       $("maxCpl").value = "42";
       $("maxCps").value = "18";
+      applySpeedUi("fast");
     }
   });
 });
@@ -185,6 +211,11 @@ $("btnRun").onclick = async () => {
         input_path: inputPath,
         mode,
         model_size: $("modelSize").value,
+        speed_profile: $("speedProfile").value,
+        asr_backend: $("asrBackend").value,
+        compute_type: $("computeType").value,
+        beam_size: Number($("beamSize").value),
+        word_timestamps: $("wordTimestamps").value === "true",
         language: $("language").value,
         separator: $("separator").value,
         use_vad: $("useVad").value === "true",

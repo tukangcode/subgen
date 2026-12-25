@@ -83,6 +83,10 @@ class SubgenTUI:
         self.source_path: str = ""
         self.mode: str = "speech"
         self.model_size: str = "base"
+        self.speed_profile: str = "fast"  # ultra_fast | fast | accurate
+        self.beam_size: int = 1
+        self.word_timestamps: bool = True
+        self.asr_backend: str = "auto"
         self.language: str = "auto"
         self.separator: str = "none"
         self.initial_prompt: str = ""
@@ -174,11 +178,13 @@ class SubgenTUI:
         while True:
             self._header("1. Input & Generate")
             print(f"  {BOLD}a.{RESET} Pick / enter media file      : {self.source_path or '(unset)'}")
-            print(f"  {BOLD}b.{RESET} Content mode (speech/music)  : {self.mode}")
+            print(f"  {BOLD}b.{RESET} Preset (fast/speech/music)   : {self.mode}")
             print(f"  {BOLD}c.{RESET} Whisper model size           : {self.model_size}")
-            print(f"  {BOLD}d.{RESET} Language                     : {self.language}")
-            print(f"  {BOLD}e.{RESET} Vocal separator              : {self.separator}")
-            print(f"  {BOLD}f.{RESET} Whisper initial prompt       : {(self.initial_prompt[:45] + '...') if len(self.initial_prompt) > 45 else (self.initial_prompt or '(none)')}")
+            print(f"  {BOLD}d.{RESET} Whisper speed profile        : {self.speed_profile} (beam={self.beam_size}, word_ts={self.word_timestamps})")
+            print(f"  {BOLD}e.{RESET} Language                     : {self.language}")
+            print(f"  {BOLD}f.{RESET} Vocal separator              : {self.separator}")
+            print(f"  {BOLD}g.{RESET} ASR backend                  : {self.asr_backend} (auto / faster_whisper / whisper_cpp)")
+            print(f"  {BOLD}h.{RESET} Whisper initial prompt       : {(self.initial_prompt[:45] + '...') if len(self.initial_prompt) > 45 else (self.initial_prompt or '(none)')}")
             print(f"  {BOLD}{GREEN}r.{RESET} RUN PIPELINE NOW (cached stages reused)")
             print(f"  {BOLD}{YELLOW}F.{RESET} FORCE RE-RUN (ignore stage cache)")
             print(f"  {BOLD}0.{RESET} Back to Main Menu")
@@ -200,22 +206,60 @@ class SubgenTUI:
                 if self.source_path and not self.metadata.title:
                     self.metadata.title = Path(self.source_path).stem
             elif ch == "b":
-                m = _ask("Mode (speech / music)", self.mode).lower()
-                if m in ("speech", "music"):
+                m = _ask("Preset (fast / speech / music)", self.mode).lower()
+                if m in ("fast", "speech", "music"):
                     self.mode = m
-                    if m == "music":
+                    if m == "fast":
+                        self.model_size = "tiny"
+                        self.speed_profile = "ultra_fast"
+                        self.beam_size = 1
+                        self.word_timestamps = False
+                        self.separator = "none"
+                    elif m == "music":
                         self.model_size = "small"
+                        self.speed_profile = "fast"
+                        self.beam_size = 1
+                        self.word_timestamps = True
                         self.separator = "ffmpeg_bandpass"
                     else:
                         self.model_size = "base"
+                        self.speed_profile = "fast"
+                        self.beam_size = 1
+                        self.word_timestamps = True
                         self.separator = "none"
             elif ch == "c":
-                self.model_size = _ask("Model (tiny / base / small / medium / large-v3-turbo)", self.model_size)
+                self.model_size = _ask(
+                    "Model (tiny / tiny.en / base / base.en / distil-small.en / small / medium / large-v3-turbo)",
+                    self.model_size,
+                )
             elif ch == "d":
-                self.language = _ask("Language (auto, en, id, ja, ru, zh, ko, ...)", self.language)
+                sp = _ask("Speed profile (ultra_fast / fast / accurate)", self.speed_profile).lower()
+                if sp == "ultra_fast":
+                    self.speed_profile = "ultra_fast"
+                    self.beam_size = 1
+                    self.word_timestamps = False
+                elif sp == "fast":
+                    self.speed_profile = "fast"
+                    self.beam_size = 1
+                    self.word_timestamps = True
+                elif sp == "accurate":
+                    self.speed_profile = "accurate"
+                    self.beam_size = 5
+                    self.word_timestamps = True
+                bm = _ask("Beam size (1=greedy fastest, 5=accurate)", str(self.beam_size))
+                if bm.isdigit():
+                    self.beam_size = max(1, int(bm))
+                wt = _ask("Word timestamps for karaoke? (y/n)", "y" if self.word_timestamps else "n").lower()
+                self.word_timestamps = wt.startswith("y")
             elif ch == "e":
-                self.separator = _ask("Separator (none / ffmpeg_bandpass / demucs)", self.separator)
+                self.language = _ask("Language (auto, en, id, ja, ru, zh, ko, ...)", self.language)
             elif ch == "f":
+                self.separator = _ask("Separator (none / ffmpeg_bandpass / demucs)", self.separator)
+            elif ch == "g":
+                bk = _ask("ASR backend (auto / faster_whisper / whisper_cpp)", self.asr_backend).lower()
+                if bk in ("auto", "faster_whisper", "whisper_cpp"):
+                    self.asr_backend = bk
+            elif ch == "h":
                 self.initial_prompt = _ask("Initial prompt / glossary hint (blank to clear)", self.initial_prompt)
             elif ch in ("r", "F"):
                 if not self.source_path or not Path(self.source_path).exists():
@@ -229,6 +273,10 @@ class SubgenTUI:
             self.mode,
             overrides={
                 "model_size": self.model_size,
+                "speed_profile": self.speed_profile,
+                "beam_size": self.beam_size,
+                "word_timestamps": self.word_timestamps,
+                "asr_backend": self.asr_backend,
                 "language": self.language,
                 "separator": self.separator,
                 "separate_vocals": self.separator != "none",

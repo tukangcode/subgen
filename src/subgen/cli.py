@@ -36,6 +36,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
     overrides = {
         "model_size": args.model,
         "language": args.lang,
+        "speed_profile": args.speed,
+        "beam_size": args.beam_size,
+        "word_timestamps": False if args.no_word_timestamps else None,
+        "use_vad": False if args.no_vad else None,
+        "asr_backend": args.backend,
+        "compute_type": args.compute_type,
         "formats": [x.strip() for x in args.formats.split(",") if x.strip()] if args.formats else None,
         "max_cpl": args.max_cpl,
         "max_cps": args.max_cps,
@@ -121,8 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="Run subtitle generation pipeline on a video or audio file")
     run.add_argument("input", help="Path to video or audio file")
-    run.add_argument("--mode", choices=["speech", "music"], default="speech")
-    run.add_argument("--model", default=None, help="Whisper model size (tiny, base, small, medium, large-v3-turbo)")
+    run.add_argument("--mode", choices=["fast", "speech", "music"], default="speech")
+    run.add_argument("--model", default=None, help="Whisper model (tiny, tiny.en, base, base.en, distil-small.en, small, medium, large-v3-turbo)")
+    run.add_argument("--speed", choices=["ultra_fast", "fast", "accurate"], default=None, help="Whisper speed profile")
+    run.add_argument("--beam-size", type=int, default=None, help="Decoder beam size (1=greedy fastest, 5=accurate)")
+    run.add_argument("--no-word-timestamps", action="store_true", help="Skip word DTW alignment for ~2x faster CPU speed")
+    run.add_argument("--no-vad", action="store_true", help="Disable Silero VAD filter (recommended for loud music/singing)")
+    run.add_argument("--backend", choices=["auto", "faster_whisper", "whisper_cpp"], default=None)
+    run.add_argument("--compute-type", choices=["int8", "float16", "float32"], default=None)
     run.add_argument("--lang", default=None, help="Language code (auto, en, ru, ja, id, zh, ...)")
     run.add_argument("--formats", default=None, help="Comma-separated formats: srt,vtt,ass,lrc,json")
     run.add_argument("--separator", choices=["none", "ffmpeg_bandpass", "demucs"], default=None)
