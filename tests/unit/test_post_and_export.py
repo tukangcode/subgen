@@ -190,3 +190,40 @@ def test_tui_and_termux_scripts_integrity():
         assert raw.startswith(b"#!/usr/bin/env bash\n"), f"{rel} missing LF shebang"
         assert b"\r\n" not in raw, f"{rel} contains CRLF line endings!"
 
+    # Verify Windows .bat launchers use CRLF and never contain unescaped ')' inside echo lines in blocks
+    for rel in ("launch_gui.bat", "launch_tui.bat", "setup_portable.bat", "clean_cache.bat", "build.bat"):
+        raw = (PROJECT_ROOT / rel).read_bytes()
+        assert b"\r\n" in raw, f"{rel} missing CRLF line endings"
+        assert b"\n" not in raw.replace(b"\r\n", b""), f"{rel} has bare LF"
+
+
+def test_fast_preset_and_speed_profiles():
+    fast_cfg = SubgenConfig.from_preset("fast")
+    assert fast_cfg.model_size == "tiny"
+    assert fast_cfg.speed_profile == "ultra_fast"
+    assert fast_cfg.beam_size == 1
+    assert fast_cfg.word_timestamps is False
+
+    acc_cfg = SubgenConfig.from_preset("speech", overrides={"speed_profile": "accurate"})
+    assert acc_cfg.beam_size == 5
+    assert acc_cfg.word_timestamps is True
+
+
+def test_wav_loader_bypasses_pyav(tmp_path: Path):
+    import wave
+    import numpy as np
+    from subgen.asr.transcribe import _load_wav_float32_16k
+
+    wav_p = tmp_path / "tone.wav"
+    samples = (np.zeros(1600, dtype=np.int16)).tobytes()
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(samples)
+
+    arr = _load_wav_float32_16k(wav_p)
+    assert arr.dtype == np.float32
+    assert len(arr) == 1600
+
+

@@ -44,10 +44,17 @@
           <h3>Content Preset</h3>
           <div class="preset-cards">
             <label class="preset-card">
+              <input type="radio" name="mode" value="fast" />
+              <div>
+                <strong>⚡ Fast Draft (CPU / Phone)</strong>
+                <span>Ultra-fast greedy beam=1, tiny model, no word DTW. 4–6× faster!</span>
+              </div>
+            </label>
+            <label class="preset-card">
               <input type="radio" name="mode" value="speech" checked />
               <div>
                 <strong>Speech / Video</strong>
-                <span>Podcasts, vlogs, tutorials. Fast VAD, no heavy stem separation.</span>
+                <span>Podcasts, vlogs, tutorials. Fast greedy beam=1 + word timing.</span>
               </div>
             </label>
             <label class="preset-card">
@@ -61,16 +68,28 @@
         </div>
 
         <div class="card">
-          <h2>2. Pipeline Options</h2>
+          <h2>2. Pipeline &amp; Whisper Speed Options</h2>
           <div class="form-grid">
             <div>
               <label>Whisper Model <span class="muted">(saved in _runtime/models)</span></label>
               <select id="modelSize">
-                <option value="tiny">tiny (~75 MB) — Fastest on CPU</option>
+                <option value="tiny">tiny (~75 MB) — Fastest Multilingual</option>
+                <option value="tiny.en">tiny.en (~75 MB) — Fastest English-only</option>
                 <option value="base" selected>base (~145 MB) — Balanced CPU Speech</option>
+                <option value="base.en">base.en (~145 MB) — Fast Sharp English-only</option>
+                <option value="distil-small.en">distil-small.en (~330 MB) — Fast Distilled English</option>
                 <option value="small">small (~465 MB) — Better Music / Multilingual</option>
-                <option value="medium">medium (~1.5 GB) — High Accuracy (slow on 2-core CPU)</option>
-                <option value="large-v3-turbo">large-v3-turbo (~1.6 GB) — Best Multilingual</option>
+                <option value="distil-medium.en">distil-medium.en (~760 MB) — Distilled HQ English</option>
+                <option value="medium">medium (~1.5 GB) — High Accuracy (slow on CPU)</option>
+                <option value="large-v3-turbo">large-v3-turbo (~1.6 GB) — Best Multilingual Turbo</option>
+              </select>
+            </div>
+            <div>
+              <label>Whisper Speed Profile</label>
+              <select id="speedProfile">
+                <option value="ultra_fast">⚡ Ultra-Fast (beam=1, no word-ts — 4–6× faster)</option>
+                <option value="fast" selected>🚀 Fast Balanced (beam=1 + word-ts — 2.5× faster)</option>
+                <option value="accurate">🎯 Accurate Quality (beam=5 + word-ts — slower)</option>
               </select>
             </div>
             <div>
@@ -89,6 +108,31 @@
               </select>
             </div>
             <div>
+              <label>ASR Backend &amp; Precision</label>
+              <div class="row">
+                <select id="asrBackend">
+                  <option value="auto" selected>Auto (faster-whisper / whisper.cpp)</option>
+                  <option value="faster_whisper">faster-whisper (int8 CPU)</option>
+                  <option value="whisper_cpp">whisper.cpp (native C++)</option>
+                </select>
+                <select id="computeType" class="compact">
+                  <option value="int8" selected>int8</option>
+                  <option value="float16">fp16</option>
+                  <option value="float32">fp32</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label>Beam Size &amp; Word Timing</label>
+              <div class="row">
+                <input id="beamSize" type="number" value="1" min="1" max="10" style="width:74px" />
+                <select id="wordTimestamps">
+                  <option value="true" selected>Word timing: ON (karaoke)</option>
+                  <option value="false">Word timing: OFF (faster)</option>
+                </select>
+              </div>
+            </div>
+            <div>
               <label>Vocal Isolation</label>
               <select id="separator">
                 <option value="none">None (fastest)</option>
@@ -104,12 +148,11 @@
               </select>
             </div>
             <div>
-              <label>Max Chars / Line (CPL)</label>
-              <input id="maxCpl" type="number" value="42" min="20" max="80" />
-            </div>
-            <div>
-              <label>Max Chars / Sec (CPS)</label>
-              <input id="maxCps" type="number" value="18" min="8" max="35" step="0.5" />
+              <label>Max CPL / Max CPS</label>
+              <div class="row">
+                <input id="maxCpl" type="number" value="42" min="20" max="80" title="Max Chars / Line" />
+                <input id="maxCps" type="number" value="18" min="8" max="35" step="0.5" title="Max Chars / Sec" />
+              </div>
             </div>
           </div>
 

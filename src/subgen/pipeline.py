@@ -170,8 +170,16 @@ def run_pipeline(
             _report("align", 55, "Running forced alignment against known lyrics...")
             transcript = align_known_lyrics(asr_wav, lyrics_path, language=cfg.language)
         else:
-            _report("transcribe", 55, f"Running Whisper ({cfg.model_size}, {cfg.language})...")
-            transcript = transcribe_audio(asr_wav, cfg)
+            _report(
+                "transcribe",
+                55,
+                f"Running Whisper ({cfg.model_size}, {cfg.language}, speed={cfg.speed_profile}, beam={cfg.beam_size})...",
+            )
+            transcript = transcribe_audio(
+                asr_wav,
+                cfg,
+                progress_cb=lambda p, m: _report("transcribe", p, m),
+            )
         cache.write_json(transcript_name, transcript)
     else:
         _report("transcribe", 75, "Reusing cached transcript...")

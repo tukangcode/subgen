@@ -1,0 +1,38 @@
+# Ultra-fast CPU / Termux draft preset (greedy decoding, no word DTW overhead).
+mode: fast
+model_size: tiny
+compute_type: int8
+language: auto
+asr_backend: auto
+speed_profile: ultra_fast
+beam_size: 1
+best_of: 1
+word_timestamps: false
+temperature: 0.0
+
+separate_vocals: false
+separator: none
+
+use_vad: true
+vad_threshold: 0.5
+vad_min_speech_ms: 250
+vad_min_silence_ms: 500
+vad_pad_ms: 200
+
+no_speech_prob_max: 0.65
+avg_logprob_min: -1.2
+compression_ratio_max: 2.4
+dedupe_repeat_min: 3
+
+max_cpl: 42
+max_lines: 2
+max_cps: 19.0
+min_duration_s: 0.9
+max_duration_s: 6.0
+min_gap_ms: 80
+max_pause_break_s: 0.7
+
+formats:
+  - srt
+  - vtt
+  - json

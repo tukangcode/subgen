@@ -11,6 +11,27 @@ from subgen.utils.paths import CACHE_DIR, PROJECT_ROOT, configure_portable_env
 DEFAULT_CONFIGS_DIR = PROJECT_ROOT / "configs"
 configure_portable_env()
 
+SPEED_PROFILES: dict[str, dict[str, Any]] = {
+    "ultra_fast": {
+        "beam_size": 1,
+        "best_of": 1,
+        "word_timestamps": False,
+        "temperature": 0.0,
+    },
+    "fast": {
+        "beam_size": 1,
+        "best_of": 1,
+        "word_timestamps": True,
+        "temperature": 0.0,
+    },
+    "accurate": {
+        "beam_size": 5,
+        "best_of": 5,
+        "word_timestamps": True,
+        "temperature": 0.0,
+    },
+}
+
 
 @dataclass
 class SubgenConfig:
@@ -18,7 +39,13 @@ class SubgenConfig:
     model_size: str = "base"
     compute_type: str = "int8"
     language: str = "auto"
-    beam_size: int = 5
+    asr_backend: str = "auto"  # auto | faster_whisper | whisper_cpp
+    speed_profile: str = "fast"  # ultra_fast | fast | accurate
+    beam_size: int = 1
+    best_of: int = 1
+    word_timestamps: bool = True
+    temperature: float = 0.0
+    cpu_threads: int = 0  # 0 = auto detect CPU cores
     initial_prompt: str | None = None
 
     separate_vocals: bool = False
@@ -60,6 +87,15 @@ class SubgenConfig:
 
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in valid_names}
+
+        # Apply speed profile defaults first, then let explicit overrides win
+        req_profile = (overrides or {}).get("speed_profile") or filtered.get("speed_profile")
+        if req_profile in SPEED_PROFILES:
+            filtered["speed_profile"] = req_profile
+            for k, v in SPEED_PROFILES[req_profile].items():
+                if k not in filtered or (overrides and "speed_profile" in overrides):
+                    filtered[k] = v
+
         if overrides:
             for k, v in overrides.items():
                 if v is not None and k in valid_names:

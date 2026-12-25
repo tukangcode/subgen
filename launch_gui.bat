@@ -16,9 +16,13 @@ if exist "%RUNTIME%\venv\Scripts\python.exe" (
 ) else (
     set "PY=python"
     echo [Note] Portable venv not created yet. Launching GUI with system Python.
-    echo        Run setup_portable.bat (or Tab 5 in the GUI) to install faster-whisper.
+    echo        Run setup_portable.bat or open Tab 5 in the GUI to install faster-whisper.
 )
 
 echo Launching Subgen Studio GUI...
 "%PY%" -m subgen gui --host 127.0.0.1 --port 8765
+if errorlevel 1 (
+    echo.
+    echo Subgen GUI exited with an error. Check output above.
+)
 pause
