@@ -236,7 +236,9 @@ def transcribe_audio(
     if cfg.asr_backend == "whisper_cpp":
         if not whisper_cli:
             raise RuntimeError(
-                "whisper_cpp backend requested, but whisper-cli was not found in _runtime/tools or PATH."
+                "whisper_cpp backend requested, but whisper-cli was not found in _runtime/tools or PATH. "
+                "On Windows, switch ASR Backend to 'Auto Local (faster-whisper)', 'Gemini Audio API', "
+                "'Groq Whisper', or 'Remote GPU Worker' (whisper.cpp is mainly for Termux/Android)."
             )
         return _transcribe_whisper_cpp(audio_wav, cfg, whisper_cli, progress_cb=progress_cb)
 

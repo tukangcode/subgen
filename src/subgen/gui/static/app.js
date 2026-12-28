@@ -55,7 +55,10 @@ function setSourceMedia(filePath) {
     $("lyricsQuery").value = stem.replace(/[\[\]【】()]/g, " ").replace(/\s+/g, " ").trim();
   }
   const player = $("mediaPlayer");
-  player.src = `/api/media?path=${encodeURIComponent(filePath)}`;
+  player.dataset.triedFallback = "0";
+  const jobParam = state.jobId ? `&job_id=${encodeURIComponent(state.jobId)}` : "";
+  player.src = `/api/media?path=${encodeURIComponent(filePath)}${jobParam}`;
+  player.load();
 }
 
 // Preset auto-fill
@@ -130,9 +133,29 @@ async function refreshStatus() {
 
     renderCachedJobs(data.cached_jobs);
     renderStorageData(hw.storage, data.cached_jobs, hw.installed_backends);
+    if (data.secrets) {
+      renderSecretsUi(data.secrets);
+      annotateBackendDropdown(hw.installed_backends, data.secrets);
+    }
   } catch (e) {
     $("hwBadge").textContent = "Server error";
   }
+}
+
+function annotateBackendDropdown(backends, sec) {
+  const sel = $("asrBackend");
+  if (!sel) return;
+  const labels = {
+    auto: `Auto Local (${backends.faster_whisper ? "faster-whisper ✓" : backends.whisper_cpp ? "whisper.cpp ✓" : "install in Tab 5"})`,
+    faster_whisper: `Local faster-whisper (int8 CPU — ${backends.faster_whisper ? "✓ Ready" : "○ Not installed"})`,
+    whisper_cpp: `Local whisper.cpp (Termux/C++ — ${backends.whisper_cpp ? "✓ Ready" : "○ Not installed"})`,
+    gemini: `☁ Gemini Audio API (${sec.gemini_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
+    groq: `☁ Groq Whisper large-v3-turbo (${sec.groq_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
+    remote_gpu: `🚀 Remote GPU Worker (${sec.remote_gpu_configured ? "✓ URL set" : "○ Set Colab/RunPod in Tab 5"})`,
+  };
+  Array.from(sel.options).forEach((opt) => {
+    if (labels[opt.value]) opt.textContent = labels[opt.value];
+  });
 }
 
 function renderCachedJobs(jobs) {
@@ -385,6 +408,16 @@ $("btnSendToPrompt").onclick = () => {
 // TAB 3: MANUAL EDITOR & PLAYER
 const player = $("mediaPlayer");
 $("playbackRate").onchange = () => { player.playbackRate = Number($("playbackRate").value); };
+
+player.addEventListener("error", () => {
+  if (player.dataset.triedFallback === "1") return;
+  if (state.jobId) {
+    player.dataset.triedFallback = "1";
+    player.src = `/api/media?job_id=${encodeURIComponent(state.jobId)}&audio_fallback=1`;
+    player.load();
+    toast("Video format/path unavailable — switched preview to cached audio WAV for subtitle sync.");
+  }
+});
 
 player.addEventListener("timeupdate", () => {
   const t = player.currentTime || 0;
@@ -875,12 +908,15 @@ document.querySelectorAll("[data-install]").forEach((btn) => {
   };
 });
 
-async function loadGuide() {
+async function loadGuide(doc = "cloud") {
   try {
-    const data = await api("/api/guide");
+    const data = await api(`/api/guide?doc=${encodeURIComponent(doc)}`);
     $("guideContent").textContent = data.markdown;
   } catch (_) {}
 }
+
+$("btnDocCloud").onclick = () => loadGuide("cloud");
+$("btnDocMain").onclick = () => loadGuide("guide");
 
 function escapeHtml(s) {
   return String(s ?? "")

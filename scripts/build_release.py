@@ -13,12 +13,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "subgen"
 DIST = ROOT / "dist"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 COMMON_FILES = [
     "pyproject.toml",
     "README.md",
     "GUIDE.md",
+    "SETUP_CLOUD_AND_COLAB.md",
     ".gitignore",
     ".gitattributes",
 ]

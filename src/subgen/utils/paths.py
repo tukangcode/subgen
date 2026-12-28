@@ -186,6 +186,22 @@ def from_portable_rel(stored: str, base: Path) -> Path:
     return p
 
 
+def resolve_portable_media_path(stored: str) -> Path:
+    """Resolve a media path even if an external SSD switched drive letters (e.g. E:\\ -> F:\\)."""
+    p = Path(stored)
+    if p.exists():
+        return p
+    if p.drive and PROJECT_ROOT.drive and p.drive.upper() != PROJECT_ROOT.drive.upper():
+        swapped = Path(PROJECT_ROOT.drive + str(p)[len(p.drive) :])
+        if swapped.exists():
+            return swapped
+    for search_dir in (PROJECT_ROOT.parent, OUTPUT_DIR, PROJECT_ROOT):
+        cand = search_dir / p.name
+        if cand.exists():
+            return cand
+    return p
+
+
 def dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
