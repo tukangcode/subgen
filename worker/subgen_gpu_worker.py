@@ -2,6 +2,8 @@
 
 Uses async job submission (POST /jobs + GET /jobs/{id}) so long vocal separation,
 first-time model downloads, and long videos NEVER hit Cloudflare's 100s HTTP 524 timeout!
+Defaults to fast 66MB UVR-MDX-NET-Inst_HQ_3.onnx (~10s on T4 GPU) with model caching
+and live elapsed-time heartbeats.
 
 Usage:
     SUBGEN_WORKER_TOKEN=mysecret uvicorn subgen_gpu_worker:app --host 0.0.0.0 --port 8899
@@ -10,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -22,12 +25,19 @@ from typing import Any
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 
-app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.1")
+app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.2")
 
 WORKER_TOKEN = os.environ.get("SUBGEN_WORKER_TOKEN", "").strip()
 DEFAULT_MODEL = os.environ.get("SUBGEN_GPU_MODEL", "large-v3-turbo")
-SEP_MODEL = os.environ.get("SUBGEN_SEP_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+# Fast 66MB ONNX vocal separator (~8-15s on T4 GPU vs 2-5 min for 640MB BS-RoFormer)
+SEP_MODEL = os.environ.get("SUBGEN_SEP_MODEL", "UVR-MDX-NET-Inst_HQ_3.onnx")
+SEP_MODEL_DIR = os.environ.get("SUBGEN_SEP_MODEL_DIR", "/tmp/subgen-sep-models")
+
 _WHISPER_CACHE: dict[str, Any] = {}
+_SEP_LOCK = threading.Lock()
+_SEP_MODEL_LOADED: str | None = None
+_SEP_INSTANCE: Any = None
+
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
 
@@ -69,24 +79,64 @@ def _load_pcm16(wav_path: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def _separate_on_gpu(src_audio: Path, work_dir: Path) -> Path:
-    if importlib.util.find_spec("audio_separator") is not None:
-        from audio_separator.separator import Separator
+def _get_separator(work_dir: Path, status_cb=None):
+    global _SEP_INSTANCE, _SEP_MODEL_LOADED
+    from audio_separator.separator import Separator
 
-        sep = Separator(output_dir=str(work_dir), output_format="WAV", output_single_stem="Vocals")
+    Path(SEP_MODEL_DIR).mkdir(parents=True, exist_ok=True)
+    if _SEP_INSTANCE is None or _SEP_MODEL_LOADED != SEP_MODEL:
+        if status_cb:
+            status_cb("loading_separator", 18, f"Loading/downloading vocal separator '{SEP_MODEL}' (~66 MB)...")
+        sep = Separator(
+            model_file_dir=SEP_MODEL_DIR,
+            output_dir=str(work_dir),
+            output_format="WAV",
+            output_single_stem="Vocals",
+            mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.25, "batch_size": 4, "enable_denoise": False},
+        )
+        sep.load_model(model_filename=SEP_MODEL)
+        _SEP_INSTANCE = sep
+        _SEP_MODEL_LOADED = SEP_MODEL
+    else:
+        _SEP_INSTANCE.output_dir = str(work_dir)
+    return _SEP_INSTANCE
+
+
+def _separate_on_gpu(src_audio: Path, work_dir: Path, status_cb=None) -> Path:
+    if importlib.util.find_spec("audio_separator") is not None:
+        stop_evt = threading.Event()
+        t0 = time.monotonic()
+
+        def _heartbeat() -> None:
+            while not stop_evt.wait(4.0):
+                elapsed = int(time.monotonic() - t0)
+                if status_cb:
+                    status_cb("separating", min(44, 24 + elapsed // 4), f"Separating vocals ({SEP_MODEL}, {elapsed}s elapsed)...")
+
+        hb = threading.Thread(target=_heartbeat, daemon=True)
+        hb.start()
         try:
-            sep.load_model(model_filename=SEP_MODEL)
-        except Exception:
-            sep.load_model(model_filename="UVR-MDX-NET-Inst_HQ_3.onnx")
-        outputs = sep.separate(str(src_audio))
+            with _SEP_LOCK:
+                sep = _get_separator(work_dir, status_cb=status_cb)
+                if status_cb:
+                    status_cb("separating", 26, f"Separating vocals with {SEP_MODEL} on GPU...")
+                outputs = sep.separate(str(src_audio))
+        finally:
+            stop_evt.set()
+
         for item in outputs:
             p = Path(item)
             if not p.is_absolute():
                 p = work_dir / p
             if p.exists():
+                elapsed = time.monotonic() - t0
+                if status_cb:
+                    status_cb("separating", 46, f"Vocal separation done in {elapsed:.1f}s!")
                 return _to_wav_16k(p, work_dir / "vocals_16k.wav")
 
     if importlib.util.find_spec("demucs") is not None:
+        if status_cb:
+            status_cb("separating", 26, "Separating vocals with Demucs on GPU...")
         subprocess.run(
             ["python3", "-m", "demucs", "--two-stems", "vocals", "-n", "htdemucs", "-o", str(work_dir), str(src_audio)],
             check=True,
@@ -133,15 +183,14 @@ def _run_gpu_pipeline(
         in_path.write_bytes(raw_bytes)
 
         if separate_vocals:
-            _upd("separating", 22, "Running GPU neural vocal separation (first run downloads model)...")
-            wav_16k = _separate_on_gpu(in_path, work)
+            wav_16k = _separate_on_gpu(in_path, work, status_cb=_upd)
         else:
-            _upd("extracting", 22, "Converting uploaded audio to 16kHz WAV...")
+            _upd("extracting", 35, "Converting uploaded audio to 16kHz WAV (skipping separation)...")
             wav_16k = _to_wav_16k(in_path, work / "raw_16k.wav")
 
         audio_arr = _load_pcm16(wav_16k)
         use_model = model_size or DEFAULT_MODEL
-        _upd("loading_whisper", 50, f"Loading Whisper '{use_model}' on GPU (first run downloads model)...")
+        _upd("loading_whisper", 50, f"Loading Whisper '{use_model}' on GPU...")
         model = _get_whisper(use_model)
 
         lang = None if language in ("auto", "", None) else language
@@ -205,7 +254,7 @@ def _run_gpu_pipeline(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "0.5.1",
+        "version": "0.5.2",
         "async_jobs": True,
         "gpu": _detect_gpu(),
         "engines": {
@@ -236,7 +285,6 @@ async def submit_job(
     job_id = uuid.uuid4().hex[:12]
 
     with _JOBS_LOCK:
-        # Keep memory tidy (retain latest 20 jobs)
         if len(_JOBS) > 20:
             oldest = sorted(_JOBS.items(), key=lambda kv: kv[1].get("created_at", 0))[:-20]
             for k, _ in oldest:
@@ -313,7 +361,6 @@ async def transcribe(
     word_timestamps: str = Form("true"),
     initial_prompt: str = Form(""),
 ) -> dict[str, Any]:
-    """Legacy synchronous endpoint kept for short clips / backward compatibility."""
     raw_bytes = await file.read()
     return _run_gpu_pipeline(
         raw_bytes=raw_bytes,
