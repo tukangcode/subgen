@@ -163,13 +163,32 @@ def _decode_array_single(
     use_vad_flag: bool,
     time_offset_s: float = 0.0,
     progress_cb: TranscribeProgress | None = None,
+    temp_schedule: tuple[float, ...] | None = None,
+    rep_penalty: float | None = None,
+    beam_override: int | None = None,
 ) -> tuple[list[dict[str, Any]], Any]:
+    is_music = cfg.mode == "music"
+    # Always use a temperature fallback tuple so Whisper escapes repetition loops automatically!
+    temps = temp_schedule or (
+        (0.0, 0.2, 0.4, 0.6, 0.8) if cfg.speed_profile == "ultra_fast" else (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    )
+    beam = beam_override if beam_override is not None else max(1, cfg.beam_size)
+    penalty = rep_penalty if rep_penalty is not None else 1.12
+    no_repeat_ngram = 0 if is_music else 3
+    no_speech_thresh = 0.95 if is_music else 0.6
+    log_prob_thresh = -1.5 if is_music else -1.0
+
     segs_iter, dec_info = model.transcribe(
         audio_array,
         language=language,
-        beam_size=max(1, cfg.beam_size),
-        best_of=max(1, cfg.best_of),
-        temperature=cfg.temperature,
+        beam_size=beam,
+        best_of=max(beam, cfg.best_of),
+        temperature=temps,
+        repetition_penalty=penalty,
+        no_repeat_ngram_size=no_repeat_ngram,
+        compression_ratio_threshold=2.2,
+        log_prob_threshold=log_prob_thresh,
+        no_speech_threshold=no_speech_thresh,
         initial_prompt=cfg.initial_prompt,
         word_timestamps=bool(cfg.word_timestamps),
         vad_filter=use_vad_flag,
@@ -277,9 +296,9 @@ def transcribe_audio(
     audio_array = _load_wav_float32_16k(audio_wav)
     total_audio_s = len(audio_array) / 16000.0
 
-    # Vocal-energy chunking for long music/singing tracks prevents 60s skipped verses!
-    if cfg.vocal_chunking and total_audio_s > 50.0:
-        chunks = detect_vocal_chunks(audio_wav)
+    # Vocal-energy chunking (<=28.5s native Whisper windows) prevents skipped verses & loop collapse!
+    if cfg.vocal_chunking and total_audio_s > 30.0:
+        chunks = detect_vocal_chunks(audio_wav, target_chunk_s=22.0, max_chunk_s=28.0, overlap_s=0.6)
         if len(chunks) > 1:
             all_segs: list[dict[str, Any]] = []
             detected_lang = cfg.language
@@ -289,7 +308,7 @@ def transcribe_audio(
                     pct = 58 + int(((idx - 1) / len(chunks)) * 30)
                     progress_cb(
                         pct,
-                        f"Chunk {idx}/{len(chunks)} ({c_start:.0f}s–{c_end:.0f}s) — preventing skipped verses...",
+                        f"Chunk {idx}/{len(chunks)} ({c_start:.0f}s–{c_end:.0f}s) — anti-skip <=28s window...",
                     )
                 s_idx = max(0, int(c_start * 16000))
                 e_idx = min(len(audio_array), int(c_end * 16000))
@@ -299,6 +318,31 @@ def transcribe_audio(
                 c_segs, c_info = _decode_array_single(
                     model, chunk_arr, cfg, language, use_vad_flag=False, time_offset_s=c_start
                 )
+
+                # Automatic per-chunk loop recovery: if a chunk hit a repetition loop, retry with stronger penalty & beam!
+                hit_loop = any(float(s.get("compression_ratio", 1.0)) > 2.4 for s in c_segs)
+                if hit_loop:
+                    if progress_cb:
+                        progress_cb(
+                            pct,
+                            f"Chunk {idx}/{len(chunks)} hit repetition loop — retrying with anti-loop beam...",
+                        )
+                    retry_segs, retry_info = _decode_array_single(
+                        model,
+                        chunk_arr,
+                        cfg,
+                        language,
+                        use_vad_flag=False,
+                        time_offset_s=c_start,
+                        temp_schedule=(0.2, 0.4, 0.6, 0.8),
+                        rep_penalty=1.25,
+                        beam_override=max(3, cfg.beam_size),
+                    )
+                    retry_max_cr = max((float(s.get("compression_ratio", 1.0)) for s in retry_segs), default=99.0)
+                    orig_max_cr = max((float(s.get("compression_ratio", 1.0)) for s in c_segs), default=99.0)
+                    if retry_segs and retry_max_cr < orig_max_cr:
+                        c_segs, c_info = retry_segs, retry_info
+
                 if idx == 1 and getattr(c_info, "language", None):
                     detected_lang = c_info.language
                     lang_prob = round(float(c_info.language_probability), 3)

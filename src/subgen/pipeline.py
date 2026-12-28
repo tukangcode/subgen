@@ -198,6 +198,7 @@ def run_pipeline(
     # Stage 4: Transcription or known-lyrics alignment (config-aware cache!)
     asr_key = _config_hash(
         {
+            "decoder_rev": 2,
             "model_size": cfg.model_size,
             "language": cfg.language,
             "asr_backend": cfg.asr_backend,
