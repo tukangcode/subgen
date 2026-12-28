@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -146,6 +147,22 @@ def test_gui_server_smoke(tmp_path: Path):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/guide", timeout=5) as r:
             gd = json.loads(r.read().decode("utf-8"))
             assert "Single-Folder Portable Architecture" in gd["markdown"]
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/guide?doc=cloud", timeout=5) as r:
+            gd_cloud = json.loads(r.read().decode("utf-8"))
+            assert "Gemini Audio API" in gd_cloud["markdown"]
+
+        # Verify Range + HEAD media streaming with explicit video/mp4 MIME type
+        fake_mp4 = tmp_path / "clip.mp4"
+        fake_mp4.write_bytes(b"0123456789ABCDEF" * 16)
+        req_range = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/media?path={urllib.parse.quote(str(fake_mp4))}",
+            headers={"Range": "bytes=0-15"},
+        )
+        with urllib.request.urlopen(req_range, timeout=5) as r:
+            assert r.status == 206
+            assert r.headers.get("Content-Type") == "video/mp4"
+            assert len(r.read()) == 16
 
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/export",

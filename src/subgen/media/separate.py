@@ -39,6 +39,28 @@ def _separate_mdx_onnx(
     return None
 
 
+def effective_separator_name(requested: str) -> tuple[str, str | None]:
+    """Return (actual_separator_to_run, optional_warning_note) without silently misleading the user."""
+    if requested == "none":
+        return "none", None
+    if requested == "mdx_onnx":
+        if importlib.util.find_spec("audio_separator") is not None:
+            return "mdx_onnx", None
+        return (
+            "ffmpeg_bandpass",
+            "MDX-Net ONNX (audio-separator) is not installed — using fast FFmpeg bandpass fallback. "
+            "Install MDX-Net ONNX in Tab 5 or use Gemini / Remote GPU for true vocal separation.",
+        )
+    if requested == "demucs":
+        if importlib.util.find_spec("demucs") is not None:
+            return "demucs", None
+        return (
+            "ffmpeg_bandpass",
+            "Demucs is not installed — using fast FFmpeg bandpass fallback.",
+        )
+    return "ffmpeg_bandpass", None
+
+
 def separate_vocals(
     audio_wav: Path,
     out_dir: Path,

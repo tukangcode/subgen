@@ -43,12 +43,26 @@ from subgen.utils.paths import (
     from_portable_rel,
     load_secrets,
     mask_secrets,
+    resolve_portable_media_path,
     save_secrets,
     storage_summary,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
+EXPLICIT_MIME = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/mp4",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+}
 
 
 class _TaskManager:
@@ -317,14 +331,28 @@ class SubgenHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _stream_media(self, path_str: str) -> None:
-        p = Path(path_str)
-        if not p.exists() or not p.is_file():
+    def _stream_media(
+        self,
+        path_str: str,
+        job_id: str = "",
+        audio_fallback: bool = False,
+        head_only: bool = False,
+    ) -> None:
+        p: Path | None = None
+        if not audio_fallback and path_str:
+            cand = resolve_portable_media_path(path_str)
+            if cand.exists() and cand.is_file():
+                p = cand
+        if p is None and job_id:
+            wav_cand = StageCache(CACHE_DIR, job_id).path("audio_16k.wav")
+            if wav_cand.exists() and wav_cand.is_file():
+                p = wav_cand
+        if p is None:
             self.send_error(HTTPStatus.NOT_FOUND, "Media file not found")
             return
+
         file_size = p.stat().st_size
-        ctype, _ = mimetypes.guess_type(str(p))
-        ctype = ctype or "application/octet-stream"
+        ctype = EXPLICIT_MIME.get(p.suffix.lower()) or mimetypes.guess_type(str(p))[0] or "application/octet-stream"
 
         range_header = self.headers.get("Range")
         start = 0
@@ -338,6 +366,11 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 start = int(s_part)
             if e_part:
                 end = min(file_size - 1, int(e_part))
+            if start >= file_size:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{file_size}")
+                self.end_headers()
+                return
             status = HTTPStatus.PARTIAL_CONTENT
 
         length = max(0, end - start + 1)
@@ -348,6 +381,8 @@ class SubgenHandler(BaseHTTPRequestHandler):
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         self.end_headers()
+        if head_only:
+            return
 
         with p.open("rb") as f:
             f.seek(start)
@@ -358,9 +393,23 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     break
                 remaining -= len(chunk)
+
+    def do_HEAD(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/media":
+            qs = urllib.parse.parse_qs(parsed.query)
+            self._stream_media(
+                (qs.get("path") or [""])[0],
+                job_id=(qs.get("job_id") or [""])[0],
+                audio_fallback=(qs.get("audio_fallback") or ["0"])[0] == "1",
+                head_only=True,
+            )
+            return
+        self.send_response(HTTPStatus.OK)
+        self.end_headers()
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -372,6 +421,7 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "hardware": detect_hardware().to_dict(),
+                        "secrets": mask_secrets(load_secrets()),
                         "default_output_dir": str(OUTPUT_DIR),
                         "nearby_media": _scan_nearby_media(),
                         "cached_jobs": list_cached_jobs(CACHE_DIR),
@@ -395,6 +445,10 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 job_id = (qs.get("job_id") or [""])[0]
                 cache = StageCache(CACHE_DIR, job_id)
                 info = cache.read_json("media_info.json") if cache.exists("media_info.json") else {}
+                if info.get("path"):
+                    healed = resolve_portable_media_path(str(info["path"]))
+                    if healed.exists():
+                        info["path"] = str(healed)
                 cues = []
                 if cache.exists("edited_cues.json"):
                     cues = cache.read_json("edited_cues.json")
@@ -414,10 +468,13 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 self._send_json({"job_id": job_id, "media_info": info, "cues": cues, "qa": qa})
             elif path == "/api/media":
                 media_path = (qs.get("path") or [""])[0]
-                self._stream_media(media_path)
+                job_id = (qs.get("job_id") or [""])[0]
+                audio_fallback = (qs.get("audio_fallback") or ["0"])[0] == "1"
+                self._stream_media(media_path, job_id=job_id, audio_fallback=audio_fallback)
             elif path == "/api/guide":
-                guide_p = PROJECT_ROOT / "GUIDE.md"
-                text = guide_p.read_text(encoding="utf-8") if guide_p.exists() else "Guide not found."
+                doc = (qs.get("doc") or ["guide"])[0]
+                target = PROJECT_ROOT / ("SETUP_CLOUD_AND_COLAB.md" if doc == "cloud" else "GUIDE.md")
+                text = target.read_text(encoding="utf-8") if target.exists() else "Guide not found."
                 self._send_json({"markdown": text})
             else:
                 self._serve_static(path)

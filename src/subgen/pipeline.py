@@ -18,7 +18,7 @@ from subgen.export.metadata import ReleaseMetadata
 from subgen.export.srt import write_srt
 from subgen.export.vtt import write_vtt
 from subgen.media.ingest import extract_wav, probe_media
-from subgen.media.separate import separate_vocals
+from subgen.media.separate import effective_separator_name, separate_vocals
 from subgen.post.filter import filter_segments
 from subgen.post.qa import build_qa_report
 from subgen.post.segment import Cue, build_cues
@@ -143,17 +143,21 @@ def run_pipeline(
     asr_wav = raw_wav
     # Skip local vocal separation if sending directly to Remote GPU (the remote GPU runs BS-RoFormer/Demucs!)
     run_local_sep = cfg.separate_vocals and cfg.separator != "none" and cfg.asr_backend != "remote_gpu"
+    actual_sep, sep_warn = effective_separator_name(cfg.separator) if run_local_sep else ("none", None)
     sep_key = _config_hash(
         {
             "separate_vocals": run_local_sep,
-            "separator": cfg.separator if run_local_sep else "none",
+            "separator": actual_sep if run_local_sep else "none",
             "mdx_model": cfg.mdx_model,
             "demucs_model": cfg.demucs_model,
             "demucs_shifts": cfg.demucs_shifts,
         }
     )
     if run_local_sep:
-        _report("separate", 28, f"Isolating vocals ({cfg.separator})...")
+        if sep_warn:
+            _report("separate", 26, sep_warn)
+        else:
+            _report("separate", 28, f"Isolating vocals ({actual_sep})...")
         sep_dir = cache.path("separated")
         sep_meta_name = "sep_meta.json"
         reused_sep = False
