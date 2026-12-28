@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from subgen.export.metadata import ReleaseMetadata
+from subgen.export.metadata import ReleaseMetadata, format_cue_text_for_track
 from subgen.post.segment import Cue
 
 
@@ -14,6 +14,7 @@ def _fmt_lrc_time(seconds: float) -> str:
 
 
 def write_lrc(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None = None) -> Path:
+    track = metadata.export_track if metadata else "original"
     lines: list[str] = []
     if metadata:
         if metadata.title:
@@ -32,7 +33,8 @@ def write_lrc(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None 
             lines.append("")
 
     for cue in cues:
-        flat = cue.text.replace("\n", " ").strip()
+        formatted = format_cue_text_for_track(cue, track, sep=" / ")
+        flat = formatted.replace("\n", " ").strip()
         lines.append(f"{_fmt_lrc_time(cue.start)}{flat}")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path

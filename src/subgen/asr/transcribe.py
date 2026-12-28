@@ -100,6 +100,8 @@ def _transcribe_whisper_cpp(
         cmd += ["-l", cfg.language]
     else:
         cmd += ["-l", "auto"]
+    if cfg.task == "translate":
+        cmd += ["-tr"]
     if cfg.initial_prompt:
         cmd += ["--prompt", cfg.initial_prompt]
 
@@ -181,6 +183,7 @@ def _decode_array_single(
     segs_iter, dec_info = model.transcribe(
         audio_array,
         language=language,
+        task="translate" if cfg.task == "translate" else "transcribe",
         beam_size=beam,
         best_of=max(beam, cfg.best_of),
         temperature=temps,

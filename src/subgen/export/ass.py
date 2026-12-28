@@ -32,6 +32,7 @@ def write_ass(
 ) -> Path:
     meta = metadata or ReleaseMetadata()
     use_karaoke = meta.karaoke if karaoke is None else karaoke
+    track = (meta.export_track or "original").lower().strip()
 
     info_lines = [
         "[Script Info]",
@@ -63,13 +64,17 @@ def write_ass(
 
     pri = hex_to_ass_color(meta.primary_color, 0)
     sec = hex_to_ass_color(meta.secondary_color, 0)
+    trc = hex_to_ass_color(meta.translation_color, 0)
     outc = hex_to_ass_color(meta.outline_color, 0)
+    rom_size = max(28, meta.translation_font_size - 8)
 
     style_block = [
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{meta.font_name},{meta.font_size},{pri},{sec},{outc},&H80000000,-1,0,0,0,100,100,0,0,1,3,1,{meta.alignment},60,60,{meta.margin_v},1",
+        f"Style: Translation,{meta.font_name},{meta.translation_font_size},{trc},{sec},{outc},&H80000000,0,0,0,0,100,100,0,0,1,2.5,1,{meta.alignment},60,60,{meta.margin_v},1",
+        f"Style: Romanization,{meta.font_name},{rom_size},&H00FFE6B3,{sec},{outc},&H80000000,0,-1,0,0,100,100,0,0,1,2,1,{meta.alignment},60,60,{meta.margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -77,9 +82,30 @@ def write_ass(
 
     lines = info_lines + style_block
     for cue in cues:
-        text = _karaoke_text(cue) if use_karaoke else cue.text.replace("\n", r"\N")
+        orig_ass = _karaoke_text(cue) if use_karaoke else cue.text.replace("\n", r"\N")
+        trans_ass = cue.translation.replace("\n", r"\N") if cue.translation else ""
+        rom_ass = cue.romanization.replace("\n", r"\N") if cue.romanization else ""
+
+        if track == "translation":
+            final_text = trans_ass or orig_ass
+            style = "Translation" if trans_ass else "Default"
+        elif track == "bilingual":
+            style = "Default"
+            final_text = f"{orig_ass}\\N{{\\rTranslation}}{trans_ass}" if trans_ass else orig_ass
+        elif track == "trilingual":
+            style = "Default"
+            parts = [orig_ass]
+            if rom_ass:
+                parts.append(f"{{\\rRomanization}}{rom_ass}")
+            if trans_ass:
+                parts.append(f"{{\\rTranslation}}{trans_ass}")
+            final_text = r"\N".join(parts)
+        else:
+            style = "Default"
+            final_text = orig_ass
+
         lines.append(
-            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},Default,,0,0,0,,{text}"
+            f"Dialogue: 0,{_fmt_ass_time(cue.start)},{_fmt_ass_time(cue.end)},{style},,0,0,0,,{final_text}"
         )
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_path

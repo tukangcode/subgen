@@ -28,6 +28,7 @@ from subgen.media.ingest import extract_wav
 from subgen.media.waveform import compute_waveform_peaks
 from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline
 from subgen.post.qa import build_qa_report
+from subgen.translate.translator import translate_cues
 from subgen.utils.cache import (
     StageCache,
     clean_all_cache,
@@ -112,6 +113,7 @@ class _TaskManager:
                 overrides = {
                     "model_size": payload.get("model_size"),
                     "language": payload.get("language"),
+                    "task": payload.get("task") or "transcribe",
                     "speed_profile": payload.get("speed_profile"),
                     "asr_backend": payload.get("asr_backend"),
                     "compute_type": payload.get("compute_type"),
@@ -632,6 +634,23 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     artist=str(body.get("artist") or ""),
                     language=str(body.get("language") or "auto"),
                 )
+                self._send_json(res)
+
+            elif path == "/api/translate":
+                res = translate_cues(
+                    cues=body.get("cues") or [],
+                    target_lang=str(body.get("target_lang") or "en"),
+                    provider=str(body.get("provider") or "gemini"),
+                    source_lang=str(body.get("source_lang") or "auto"),
+                    style=str(body.get("style") or "song_lyrics"),
+                    include_romanization=bool(body.get("include_romanization", False)),
+                    title=str(body.get("title") or ""),
+                    artist=str(body.get("artist") or ""),
+                    model_override=str(body.get("model_override") or ""),
+                )
+                job_id = str(body.get("job_id") or "")
+                if job_id and res.get("cues"):
+                    StageCache(CACHE_DIR, job_id).write_json("edited_cues.json", res["cues"])
                 self._send_json(res)
 
             elif path == "/api/cache/clean":

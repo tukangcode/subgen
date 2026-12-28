@@ -21,6 +21,7 @@ class HardwareReport:
     ffmpeg_path: str | None
     ffprobe_path: str | None
     whisper_cli_path: str | None
+    opencode_path: str | None
     has_cuda: bool
     recommended_device: str
     recommended_compute_type: str
@@ -54,6 +55,7 @@ def _detect_cuda() -> bool:
 def detect_hardware() -> HardwareReport:
     has_cuda = _detect_cuda()
     whisper_cli = resolve_tool("whisper-cli") or resolve_tool("whisper-cpp")
+    opencode_bin = resolve_tool("opencode")
     return HardwareReport(
         platform=platform.system(),
         machine=platform.machine(),
@@ -63,12 +65,14 @@ def detect_hardware() -> HardwareReport:
         ffmpeg_path=resolve_tool("ffmpeg"),
         ffprobe_path=resolve_tool("ffprobe"),
         whisper_cli_path=whisper_cli,
+        opencode_path=opencode_bin,
         has_cuda=has_cuda,
         recommended_device="cuda" if has_cuda else "cpu",
         recommended_compute_type="float16" if has_cuda else "int8",
         installed_backends={
             "faster_whisper": _has_module("faster_whisper"),
             "whisper_cpp": whisper_cli is not None,
+            "opencode": opencode_bin is not None,
             "mdx_onnx": _has_module("audio_separator"),
             "silero_vad": _has_module("silero_vad"),
             "demucs": _has_module("demucs"),

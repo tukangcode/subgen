@@ -10,6 +10,7 @@ from subgen.asr.remote_gpu import check_remote_gpu
 from subgen.config import SubgenConfig
 from subgen.lyrics.online import search_lrclib
 from subgen.pipeline import run_pipeline, run_post_and_export
+from subgen.translate.translator import translate_cues
 from subgen.utils.cache import StageCache, clean_all_cache, clean_job_cache, clean_models_and_pip, list_cached_jobs
 from subgen.utils.hardware import detect_hardware
 from subgen.utils.paths import CACHE_DIR, configure_portable_env, from_portable_rel
@@ -38,6 +39,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     overrides = {
         "model_size": args.model,
         "language": args.lang,
+        "task": args.task,
         "speed_profile": args.speed,
         "beam_size": args.beam_size,
         "word_timestamps": False if args.no_word_timestamps else None,
@@ -152,6 +154,29 @@ def _cmd_reinforce(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_translate(args: argparse.Namespace) -> int:
+    cache = StageCache(Path(args.cache_dir), args.job_id)
+    if not cache.exists("edited_cues.json"):
+        print(f"No edited_cues.json found for job_id={args.job_id}", file=sys.stderr)
+        return 1
+    cues = cache.read_json("edited_cues.json")
+    res = translate_cues(
+        cues=cues,
+        target_lang=args.to,
+        provider=args.provider,
+        source_lang=args.source_lang,
+        style=args.style,
+        include_romanization=args.romanize,
+        title=args.title,
+        artist=args.artist,
+        model_override=args.model,
+    )
+    cache.write_json("edited_cues.json", res["cues"])
+    summary = {k: v for k, v in res.items() if k != "cues"}
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="subgen", description="Portable stage-cached video & music subtitle studio")
     sub = p.add_subparsers(dest="command", required=True)
@@ -179,7 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--chunked", action="store_true", help="Split long songs on RMS valleys so verses are never skipped")
     run.add_argument("--backend", choices=["auto", "faster_whisper", "whisper_cpp", "gemini", "groq", "remote_gpu"], default=None)
     run.add_argument("--compute-type", choices=["int8", "float16", "float32"], default=None)
-    run.add_argument("--lang", default=None, help="Language code (auto, en, ru, ja, id, zh, ...)")
+    run.add_argument("--lang", default=None, help="Language code (auto, en, ja, ru, id, es, zh, ...)")
+    run.add_argument("--task", choices=["transcribe", "translate"], default="transcribe", help="Whisper task (translate = offline audio->English)")
     run.add_argument("--formats", default=None, help="Comma-separated formats: srt,vtt,ass,lrc,json")
     run.add_argument("--separator", choices=["none", "ffmpeg_bandpass", "mdx_onnx", "demucs"], default=None)
     run.add_argument("--prompt", default=None, help="Optional Whisper initial prompt / glossary / lyrics hint")
@@ -232,6 +258,19 @@ def build_parser() -> argparse.ArgumentParser:
     rf.add_argument("--inspect", action="store_true", help="Only list detected gaps & low-confidence windows")
     rf.add_argument("--cache-dir", default=str(CACHE_DIR))
     rf.set_defaults(func=_cmd_reinforce)
+
+    tr = sub.add_parser("translate", help="AI-translate cached cues (Gemini / OpenRouter / OpenAI / OpenCode CLI)")
+    tr.add_argument("job_id")
+    tr.add_argument("--to", default="en", help="Target language code (en, id, ja, ru, es, zh, ...)")
+    tr.add_argument("--provider", choices=["gemini", "openrouter", "openai", "opencode"], default="gemini")
+    tr.add_argument("--source-lang", default="auto")
+    tr.add_argument("--style", choices=["song_lyrics", "natural_subtitles", "literal"], default="song_lyrics")
+    tr.add_argument("--romanize", action="store_true", help="Also generate Romaji / Pinyin / Cyrillic Latin reading")
+    tr.add_argument("--model", default="", help="Optional model override (OpenRouter / OpenCode)")
+    tr.add_argument("--title", default="")
+    tr.add_argument("--artist", default="")
+    tr.add_argument("--cache-dir", default=str(CACHE_DIR))
+    tr.set_defaults(func=_cmd_translate)
 
     return p
 

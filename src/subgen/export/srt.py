@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from subgen.export.metadata import ReleaseMetadata, format_cue_text_for_track
 from subgen.post.segment import Cue
 
 
@@ -13,12 +14,13 @@ def _fmt_srt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def write_srt(cues: list[Cue], out_path: Path) -> Path:
+def write_srt(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None = None) -> Path:
+    track = metadata.export_track if metadata else "original"
     lines: list[str] = []
     for cue in cues:
         lines.append(str(cue.index))
         lines.append(f"{_fmt_srt_time(cue.start)} --> {_fmt_srt_time(cue.end)}")
-        lines.append(cue.text)
+        lines.append(format_cue_text_for_track(cue, track))
         lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")
     return out_path

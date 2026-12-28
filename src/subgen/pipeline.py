@@ -41,7 +41,7 @@ def export_cues(
     for fmt in formats:
         f = fmt.lower().strip()
         if f == "srt":
-            written.append(write_srt(cues, out_dir / f"{stem}.srt"))
+            written.append(write_srt(cues, out_dir / f"{stem}.srt", metadata=metadata))
         elif f == "vtt":
             written.append(write_vtt(cues, out_dir / f"{stem}.vtt", metadata=metadata))
         elif f == "ass":
@@ -67,6 +67,8 @@ def cues_from_dicts(items: list[dict[str, Any]]) -> list[Cue]:
                 end=end,
                 text=str(item.get("text", "")).strip(),
                 words=list(item.get("words") or []),
+                translation=str(item.get("translation", "")).strip(),
+                romanization=str(item.get("romanization", "")).strip(),
             )
         )
     return cues
@@ -201,6 +203,7 @@ def run_pipeline(
             "decoder_rev": 2,
             "model_size": cfg.model_size,
             "language": cfg.language,
+            "task": cfg.task,
             "asr_backend": cfg.asr_backend,
             "speed_profile": cfg.speed_profile,
             "beam_size": cfg.beam_size,

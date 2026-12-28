@@ -360,6 +360,67 @@ def test_waveform_peaks_generation(tmp_path: Path):
     assert max(res["peaks"][:50]) < max(res["peaks"][70:])
 
 
+def test_cjk_wrapping_bilingual_export_and_translation(tmp_path: Path, monkeypatch):
+    from subgen.post.segment import Cue, _wrap_lines
+    from subgen.translate import translator
+
+    # Japanese without spaces wraps cleanly at CJK boundary
+    jp = "一欠片の死者の夢を抱いて静かな夜を歩いてゆく遠い記憶の彼方へ"
+    wrapped = _wrap_lines(jp, max_cpl=42, max_lines=2)
+    assert "\n" in wrapped
+
+    # Bilingual & Trilingual exports preserve original + romanization + translation
+    cues = [
+        Cue(
+            index=1,
+            start=1.0,
+            end=4.5,
+            text="Тёмная ночь, только пули свистят по степи",
+            romanization="Tyomnaya noch, tolko puli svistyat po stepi",
+            translation="Dark is the night, only bullets whistle across the steppe",
+        )
+    ]
+    meta_bi = ReleaseMetadata(title="Dark Is The Night", language="ru", export_track="bilingual")
+    meta_tri = ReleaseMetadata(title="Dark Is The Night", language="ru", export_track="trilingual")
+
+    srt_bi = write_srt(cues, tmp_path / "bi.srt", metadata=meta_bi).read_text(encoding="utf-8")
+    assert "Тёмная ночь" in srt_bi and "Dark is the night" in srt_bi
+
+    ass_tri = write_ass(cues, tmp_path / "tri.ass", metadata=meta_tri).read_text(encoding="utf-8")
+    assert r"{\rRomanization}Tyomnaya noch" in ass_tri
+    assert r"{\rTranslation}Dark is the night" in ass_tri
+
+    lrc_bi = write_lrc(cues, tmp_path / "bi.lrc", metadata=meta_bi).read_text(encoding="utf-8")
+    assert " / Dark is the night" in lrc_bi
+
+    # Mock AI translation provider & verify 1-to-1 timestamp preservation
+    monkeypatch.setattr(
+        translator,
+        "call_translation_provider",
+        lambda prompt, provider="gemini", model_override="": {
+            "items": [
+                {"index": 1, "translation": "A fragment of a dream", "romanization": "Hitokakera no yume"},
+                {"index": 2, "translation": "Dark is the night", "romanization": "Tyomnaya noch"},
+            ]
+        },
+    )
+    tr_res = translator.translate_cues(
+        [
+            {"index": 1, "start": 2.0, "end": 5.0, "text": "一欠片の夢"},
+            {"index": 2, "start": 6.0, "end": 9.5, "text": "Тёмная ночь"},
+        ],
+        target_lang="en",
+        provider="opencode",
+        include_romanization=True,
+    )
+    assert tr_res["translated_count"] == 2
+    assert tr_res["cues"][0]["start"] == 2.0
+    assert tr_res["cues"][0]["translation"] == "A fragment of a dream"
+    assert tr_res["cues"][0]["romanization"] == "Hitokakera no yume"
+    assert tr_res["cues"][1]["translation"] == "Dark is the night"
+
+
+
 
 
 

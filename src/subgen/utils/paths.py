@@ -23,11 +23,15 @@ OUTPUT_DIR = PROJECT_ROOT / "output"
 _SECRET_ENV_FALLBACKS = {
     "gemini_api_key": "GEMINI_API_KEY",
     "gemini_model": "SUBGEN_GEMINI_MODEL",
+    "openrouter_api_key": "OPENROUTER_API_KEY",
+    "openrouter_model": "SUBGEN_OPENROUTER_MODEL",
     "groq_api_key": "GROQ_API_KEY",
     "groq_model": "SUBGEN_GROQ_MODEL",
     "openai_api_key": "OPENAI_API_KEY",
     "openai_base_url": "OPENAI_BASE_URL",
     "openai_model": "SUBGEN_OPENAI_MODEL",
+    "opencode_model": "SUBGEN_OPENCODE_MODEL",
+    "default_translate_provider": "SUBGEN_TRANSLATE_PROVIDER",
     "remote_gpu_url": "SUBGEN_REMOTE_URL",
     "remote_gpu_token": "SUBGEN_REMOTE_TOKEN",
 }
@@ -35,11 +39,15 @@ _SECRET_ENV_FALLBACKS = {
 _SECRET_DEFAULTS = {
     "gemini_api_key": "",
     "gemini_model": "gemini-2.5-flash",
+    "openrouter_api_key": "",
+    "openrouter_model": "google/gemini-2.0-flash-001",
     "groq_api_key": "",
     "groq_model": "whisper-large-v3-turbo",
     "openai_api_key": "",
     "openai_base_url": "https://api.openai.com/v1",
     "openai_model": "gpt-4o-mini",
+    "opencode_model": "",
+    "default_translate_provider": "gemini",
     "remote_gpu_url": "",
     "remote_gpu_token": "",
 }
@@ -133,6 +141,9 @@ def mask_secrets(secrets: dict[str, str]) -> dict[str, Any]:
         "gemini_configured": bool(secrets.get("gemini_api_key")),
         "gemini_masked": _mask(secrets.get("gemini_api_key", "")),
         "gemini_model": secrets.get("gemini_model") or "gemini-2.5-flash",
+        "openrouter_configured": bool(secrets.get("openrouter_api_key")),
+        "openrouter_masked": _mask(secrets.get("openrouter_api_key", "")),
+        "openrouter_model": secrets.get("openrouter_model") or "google/gemini-2.0-flash-001",
         "groq_configured": bool(secrets.get("groq_api_key")),
         "groq_masked": _mask(secrets.get("groq_api_key", "")),
         "groq_model": secrets.get("groq_model") or "whisper-large-v3-turbo",
@@ -140,6 +151,8 @@ def mask_secrets(secrets: dict[str, str]) -> dict[str, Any]:
         "openai_masked": _mask(secrets.get("openai_api_key", "")),
         "openai_base_url": secrets.get("openai_base_url") or "https://api.openai.com/v1",
         "openai_model": secrets.get("openai_model") or "gpt-4o-mini",
+        "opencode_model": secrets.get("opencode_model") or "",
+        "default_translate_provider": secrets.get("default_translate_provider") or "gemini",
         "remote_gpu_configured": bool(secrets.get("remote_gpu_url")),
         "remote_gpu_url": secrets.get("remote_gpu_url") or "",
         "remote_gpu_token_masked": _mask(secrets.get("remote_gpu_token", "")),
@@ -151,6 +164,8 @@ def resolve_tool(name: str) -> str | None:
     """Prefer portable tool in _runtime/tools/, falling back to system PATH."""
     candidates = (
         TOOLS_DIR / f"{name}.exe",
+        TOOLS_DIR / f"{name}.cmd",
+        TOOLS_DIR / f"{name}.ps1",
         TOOLS_DIR / name,
         TOOLS_DIR / "bin" / f"{name}.exe",
         TOOLS_DIR / "bin" / name,
@@ -158,7 +173,7 @@ def resolve_tool(name: str) -> str | None:
     for candidate in candidates:
         if candidate.exists():
             return str(candidate)
-    return shutil.which(name)
+    return shutil.which(name) or shutil.which(f"{name}.cmd") or shutil.which(f"{name}.ps1")
 
 
 def to_portable_rel(path: Path, base: Path) -> str:

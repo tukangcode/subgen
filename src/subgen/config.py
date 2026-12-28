@@ -39,6 +39,7 @@ class SubgenConfig:
     model_size: str = "base"
     compute_type: str = "int8"
     language: str = "auto"
+    task: str = "transcribe"  # transcribe | translate (offline Whisper -> English)
     asr_backend: str = "auto"  # auto | faster_whisper | whisper_cpp | groq | gemini | remote_gpu
     speed_profile: str = "fast"  # ultra_fast | fast | accurate
     beam_size: int = 1
