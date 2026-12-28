@@ -74,7 +74,7 @@ def transcribe_remote_gpu(
         ("model_size", cfg.model_size if cfg.model_size not in ("tiny", "base") else "large-v3-turbo"),
         ("language", cfg.language or "auto"),
         ("task", cfg.task or "transcribe"),
-        ("separate_vocals", "true" if (cfg.separate_vocals or cfg.mode == "music") else "false"),
+        ("separate_vocals", "true" if cfg.separate_vocals else "false"),
         ("beam_size", str(max(1, cfg.beam_size))),
         ("word_timestamps", "true" if cfg.word_timestamps else "false"),
         ("initial_prompt", cfg.initial_prompt or ""),
