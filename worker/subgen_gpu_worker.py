@@ -143,12 +143,18 @@ async def transcribe(
         audio_arr = _load_pcm16(wav_16k)
         model = _get_whisper(model_size or DEFAULT_MODEL)
         lang = None if language in ("auto", "", None) else language
-        use_vad = mode != "music"
+        is_music = mode == "music"
+        use_vad = not is_music
 
         segs_iter, info = model.transcribe(
             audio_arr,
             language=lang,
             beam_size=max(1, int(beam_size)),
+            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+            repetition_penalty=1.12,
+            compression_ratio_threshold=2.2,
+            no_speech_threshold=0.95 if is_music else 0.6,
+            log_prob_threshold=-1.5 if is_music else -1.0,
             initial_prompt=initial_prompt.strip() or None,
             word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
             vad_filter=use_vad,

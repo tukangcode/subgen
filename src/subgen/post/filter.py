@@ -36,12 +36,16 @@ def filter_segments(
 
     for seg in segments:
         text = str(seg.get("text", "")).strip()
+        start = float(seg.get("start", 0.0))
+        end = float(seg.get("end", start + 0.5))
         no_speech = float(seg.get("no_speech_prob", 0.0))
         avg_logprob = float(seg.get("avg_logprob", 0.0))
         comp_ratio = float(seg.get("compression_ratio", 1.0))
 
         reason: str | None = None
-        if _is_phantom(text):
+        if "start" in seg and "end" in seg and (end - start) < 0.08:
+            reason = "micro_glitch"
+        elif _is_phantom(text):
             reason = "phantom_text"
         elif _LOW_CONF_PHANTOMS.match(text) and no_speech > 0.6 and avg_logprob < -0.7:
             reason = "phantom_low_conf"

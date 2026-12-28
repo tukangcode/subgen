@@ -38,14 +38,14 @@ def _compute_rms_envelope(audio_wav: Path, frame_ms: int = 200) -> tuple[list[fl
 
 def detect_vocal_chunks(
     audio_wav: Path,
-    target_chunk_s: float = 35.0,
-    max_chunk_s: float = 48.0,
+    target_chunk_s: float = 22.0,
+    max_chunk_s: float = 28.0,
     min_chunk_s: float = 12.0,
-    overlap_s: float = 1.0,
+    overlap_s: float = 0.6,
 ) -> list[tuple[float, float]]:
-    """Split long audio on local RMS energy valleys so Whisper never skips 60s verses.
+    """Split long audio on local RMS energy valleys strictly within Whisper's 30s native window.
 
-    Works on both mixed music and isolated vocals without requiring Silero VAD.
+    Keeping every chunk <= 28.5s prevents awkward leftover tail windows and loop collapses.
     """
     frame_ms = 200
     energies, total_dur = _compute_rms_envelope(audio_wav, frame_ms=frame_ms)
@@ -64,8 +64,8 @@ def detect_vocal_chunks(
 
         lo_idx = max(0, int((start_s + min_chunk_s) / frame_s))
         hi_idx = min(len(energies) - 1, int((start_s + max_chunk_s) / frame_s))
-        search_lo = max(lo_idx, int((ideal_end - 8.0) / frame_s))
-        search_hi = min(hi_idx, int((ideal_end + 8.0) / frame_s))
+        search_lo = max(lo_idx, int((ideal_end - 5.0) / frame_s))
+        search_hi = min(hi_idx, int((ideal_end + 5.0) / frame_s))
         if search_lo > search_hi:
             search_lo, search_hi = lo_idx, hi_idx
 

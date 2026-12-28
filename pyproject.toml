@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subgen"
-version = "0.3.1"
+version = "0.3.2"
 description = "Portable offline-first + online-reinforced video & music subtitle workbench (GUI + TUI + Termux + Remote GPU)"
 requires-python = ">=3.10"
 readme = "README.md"
