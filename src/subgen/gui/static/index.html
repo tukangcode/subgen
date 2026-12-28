@@ -24,7 +24,7 @@
   <nav class="stepper" id="stepper">
     <button class="step active" data-tab="generate"><span class="num">1</span> Input &amp; Generate</button>
     <button class="step" data-tab="lyrics"><span class="num">2</span> Lyrics Compare</button>
-    <button class="step" data-tab="editor"><span class="num">3</span> Manual Editor</button>
+    <button class="step" data-tab="editor"><span class="num">3</span> Manual Editor <span id="tabCueBadge" class="pill">0</span></button>
     <button class="step" data-tab="release"><span class="num">4</span> Metadata &amp; Release</button>
     <button class="step" data-tab="storage"><span class="num">5</span> Storage, Cache &amp; Guide</button>
   </nav>
@@ -182,7 +182,10 @@
       <div class="card mt-16">
         <div class="row between">
           <h3>Pipeline Progress</h3>
-          <span id="jobStage" class="pill">Idle</span>
+          <div class="row">
+            <span id="jobStage" class="pill">Idle</span>
+            <button class="btn small primary" id="btnOpenGeneratedEditor" style="display:none">Open Cues in Editor →</button>
+          </div>
         </div>
         <div class="progress-track"><div id="jobBar" class="progress-bar" style="width:0%"></div></div>
         <p id="jobMessage" class="hint">Select a file and click Generate Subtitles, or load a cached job below.</p>
@@ -364,9 +367,13 @@
       <!-- FULL-WIDTH INTERACTIVE WAVEFORM TIMELINE -->
       <div class="card timeline-card mt-16">
         <div class="row between wrap">
-          <div class="row">
+          <div class="row wrap">
             <h2>Audio Waveform Timeline</h2>
-            <span id="timelineHint" class="muted">Click ruler/waveform to seek • Drag cue to move • Drag left/right edges to trim • Scroll/Ctrl+Wheel to zoom</span>
+            <select id="editorJobSelect" class="compact" title="Switch or reload cached job cues directly in Editor">
+              <option value="">Load cached job...</option>
+            </select>
+            <button class="btn small ghost" id="btnJumpFirstCue" title="Jump playhead & timeline to Cue #1">⏭ Cue #1</button>
+            <span id="timelineHint" class="muted">Click to seek • Drag cue to move • Drag edges to trim</span>
           </div>
           <div class="btn-group">
             <button class="btn small secondary" id="btnAddCueHere" title="Shortcut: N">+ Cue Here (N)</button>
