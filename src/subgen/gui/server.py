@@ -25,6 +25,7 @@ from subgen.lyrics.online import (
     search_lrclib,
 )
 from subgen.media.ingest import extract_wav
+from subgen.media.waveform import compute_waveform_peaks
 from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline
 from subgen.post.qa import build_qa_report
 from subgen.utils.cache import (
@@ -309,8 +310,9 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     pass
             if cache.exists("audio_16k.wav"):
                 return cache.path("audio_16k.wav")
-        src = Path(str(body.get("source_path") or ""))
-        if src.exists():
+        src_str = str(body.get("source_path") or "")
+        src = resolve_portable_media_path(src_str) if src_str else Path("")
+        if src_str and src.exists():
             tmp_cache = StageCache(CACHE_DIR, "adhoc_reinforce")
             dst = tmp_cache.path("audio_16k.wav")
             return extract_wav(src, dst, sample_rate=16000, channels=1)
@@ -471,6 +473,12 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 job_id = (qs.get("job_id") or [""])[0]
                 audio_fallback = (qs.get("audio_fallback") or ["0"])[0] == "1"
                 self._stream_media(media_path, job_id=job_id, audio_fallback=audio_fallback)
+            elif path == "/api/waveform":
+                media_path = (qs.get("path") or [""])[0]
+                job_id = (qs.get("job_id") or [""])[0]
+                bins = int((qs.get("bins") or ["1200"])[0])
+                audio_wav = self._resolve_job_audio({"job_id": job_id, "source_path": media_path})
+                self._send_json(compute_waveform_peaks(audio_wav, bins=bins))
             elif path == "/api/guide":
                 doc = (qs.get("doc") or ["guide"])[0]
                 target = PROJECT_ROOT / ("SETUP_CLOUD_AND_COLAB.md" if doc == "cloud" else "GUIDE.md")

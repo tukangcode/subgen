@@ -335,5 +335,31 @@ def test_worker_files_valid():
     assert b"\r\n" not in sh_raw
 
 
+def test_waveform_peaks_generation(tmp_path: Path):
+    import math
+    import struct
+    import wave
+
+    from subgen.media.waveform import compute_waveform_peaks
+
+    wav_p = tmp_path / "wave_test.wav"
+    sr = 16000
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = bytearray()
+        for n in range(sr * 2):
+            amp = 20000 if n >= sr else 2000
+            frames += struct.pack("<h", int(amp * math.sin(2.0 * math.pi * 440.0 * n / sr)))
+        wf.writeframes(bytes(frames))
+
+    res = compute_waveform_peaks(wav_p, bins=120)
+    assert res["duration_s"] == 2.0
+    assert res["bins"] == 120
+    assert max(res["peaks"][:50]) < max(res["peaks"][70:])
+
+
+
 
 
