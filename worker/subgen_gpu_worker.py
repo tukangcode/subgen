@@ -10,9 +10,12 @@ Usage:
 """
 from __future__ import annotations
 
+import ctypes
+import glob
 import importlib.util
 import os
 import shutil
+import site
 import subprocess
 import tempfile
 import threading
@@ -25,7 +28,57 @@ from typing import Any
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 
-app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.2")
+
+def _preload_nvidia_cuda_libs() -> list[str]:
+    """Fix `libcublas.so.12 / libcudnn not found` on Google Colab / Kaggle / RunPod.
+
+    Pip-installed `torch` / `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` place `.so` files
+    inside `site-packages/nvidia/*/lib` which is outside default `LD_LIBRARY_PATH`.
+    Preloading them with RTLD_GLOBAL makes ctranslate2's dlopen() succeed reliably!
+    """
+    loaded: list[str] = []
+    lib_dirs: list[str] = []
+    roots = list(site.getsitepackages())
+    try:
+        user_sp = site.getusersitepackages()
+        if user_sp:
+            roots.append(user_sp)
+    except Exception:
+        pass
+
+    for root in roots:
+        for pat in ("nvidia/*/lib", "torch/lib"):
+            for d in glob.glob(os.path.join(root, pat)):
+                if os.path.isdir(d) and d not in lib_dirs:
+                    lib_dirs.append(d)
+
+    if lib_dirs:
+        cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([cur_ld] if cur_ld else []))
+
+    # Preload in dependency order so ctranslate2 finds libcublas.so.12 & libcudnn immediately
+    for name_pat in (
+        "libnvJitLink.so*",
+        "libcublasLt.so.12*",
+        "libcublas.so.12*",
+        "libcudnn_ops.so.9*",
+        "libcudnn_cnn.so.9*",
+        "libcudnn.so.9*",
+        "libcudnn.so.8*",
+    ):
+        for d in lib_dirs:
+            for so_path in sorted(glob.glob(os.path.join(d, name_pat))):
+                try:
+                    ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
+                    loaded.append(os.path.basename(so_path))
+                except OSError:
+                    pass
+    return loaded
+
+
+_PRELOADED_CUDA_LIBS = _preload_nvidia_cuda_libs()
+
+app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.3")
 
 WORKER_TOKEN = os.environ.get("SUBGEN_WORKER_TOKEN", "").strip()
 DEFAULT_MODEL = os.environ.get("SUBGEN_GPU_MODEL", "large-v3-turbo")
@@ -149,6 +202,7 @@ def _separate_on_gpu(src_audio: Path, work_dir: Path, status_cb=None) -> Path:
 
 
 def _get_whisper(model_size: str):
+    _preload_nvidia_cuda_libs()
     from faster_whisper import WhisperModel
 
     gpu = _detect_gpu()
@@ -156,7 +210,16 @@ def _get_whisper(model_size: str):
     compute = "float16" if gpu["cuda"] else "int8"
     key = f"{model_size}:{device}:{compute}"
     if key not in _WHISPER_CACHE:
-        _WHISPER_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute)
+        try:
+            _WHISPER_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute)
+        except Exception as exc:
+            if device == "cuda" and ("libcublas" in str(exc) or "libcudnn" in str(exc) or "CUDA" in str(exc)):
+                # Fallback gracefully if system lacks cuBLAS 12 instead of crashing the job
+                fallback_key = f"{model_size}:cpu:int8"
+                if fallback_key not in _WHISPER_CACHE:
+                    _WHISPER_CACHE[fallback_key] = WhisperModel(model_size, device="cpu", compute_type="int8")
+                return _WHISPER_CACHE[fallback_key]
+            raise
     return _WHISPER_CACHE[key]
 
 
@@ -254,8 +317,9 @@ def _run_gpu_pipeline(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "0.5.2",
+        "version": "0.5.3",
         "async_jobs": True,
+        "cuda_libs_preloaded": len(_PRELOADED_CUDA_LIBS),
         "gpu": _detect_gpu(),
         "engines": {
             "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,

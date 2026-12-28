@@ -10,7 +10,7 @@ echo "============================================================"
 echo " Subgen RunPod GPU Worker Setup"
 echo "============================================================"
 apt-get -qq update && apt-get -qq install -y ffmpeg
-pip -q install faster-whisper fastapi uvicorn python-multipart "audio-separator[gpu]"
+pip -q install faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12 fastapi uvicorn python-multipart "audio-separator[gpu]"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
