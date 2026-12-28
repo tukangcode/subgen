@@ -420,6 +420,86 @@ def test_cjk_wrapping_bilingual_export_and_translation(tmp_path: Path, monkeypat
     assert tr_res["cues"][1]["translation"] == "Dark is the night"
 
 
+def test_remote_gpu_async_jobs_polling(tmp_path: Path):
+    import wave
+    from http.server import BaseHTTPRequestHandler
+
+    from subgen.asr.remote_gpu import transcribe_remote_gpu
+
+    poll_count = {"n": 0}
+
+    class MockGpuHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            assert self.headers.get("Authorization") == "Bearer tok123"
+            assert self.path == "/jobs"
+            body = json.dumps({"job_id": "gpu999", "status": "queued"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            assert self.path == "/jobs/gpu999"
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                payload = {"job_id": "gpu999", "status": "running", "progress": 50, "message": "Separating vocals..."}
+            else:
+                payload = {
+                    "job_id": "gpu999",
+                    "status": "done",
+                    "progress": 100,
+                    "message": "Done",
+                    "result": {
+                        "language": "ja",
+                        "duration": 4.0,
+                        "segments": [{"id": 1, "start": 0.5, "end": 3.5, "text": "一欠片の夢", "words": []}],
+                    },
+                }
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    wav_p = tmp_path / "sample.wav"
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockGpuHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cfg = SubgenConfig.from_preset("music")
+        logs = []
+        res = transcribe_remote_gpu(
+            wav_p,
+            cfg,
+            url=f"http://127.0.0.1:{port}",
+            token="tok123",
+            progress_cb=lambda p, m: logs.append((p, m)),
+            poll_interval_s=0.05,
+        )
+        assert res["language"] == "ja"
+        assert res["segments"][0]["text"] == "一欠片の夢"
+        assert poll_count["n"] == 2
+        assert any("Separating vocals" in m for _, m in logs)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 
