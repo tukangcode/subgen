@@ -111,9 +111,12 @@
               <label>ASR Backend &amp; Precision</label>
               <div class="row">
                 <select id="asrBackend">
-                  <option value="auto" selected>Auto (faster-whisper / whisper.cpp)</option>
-                  <option value="faster_whisper">faster-whisper (int8 CPU)</option>
-                  <option value="whisper_cpp">whisper.cpp (native C++)</option>
+                  <option value="auto" selected>Auto Local (faster-whisper / whisper.cpp)</option>
+                  <option value="faster_whisper">Local faster-whisper (int8 CPU)</option>
+                  <option value="whisper_cpp">Local whisper.cpp (native C++)</option>
+                  <option value="gemini">☁ Gemini Audio API (best for mixed music)</option>
+                  <option value="groq">☁ Groq Whisper large-v3-turbo (5s cloud)</option>
+                  <option value="remote_gpu">🚀 Remote GPU Worker (Colab / Kaggle / RunPod)</option>
                 </select>
                 <select id="computeType" class="compact">
                   <option value="int8" selected>int8</option>
@@ -136,16 +139,23 @@
               <label>Vocal Isolation</label>
               <select id="separator">
                 <option value="none">None (fastest)</option>
-                <option value="ffmpeg_bandpass">FFmpeg Vocal Bandpass (fast CPU)</option>
-                <option value="demucs">Demucs Neural Isolation (best for music)</option>
+                <option value="ffmpeg_bandpass">FFmpeg Vocal Bandpass (instant CPU EQ)</option>
+                <option value="mdx_onnx">MDX-Net ONNX Neural (best offline CPU music)</option>
+                <option value="demucs">Demucs Neural Isolation (PyTorch)</option>
               </select>
             </div>
             <div>
-              <label>VAD Silence Gating</label>
-              <select id="useVad">
-                <option value="true" selected>Enabled (prevents hallucinations)</option>
-                <option value="false">Disabled</option>
-              </select>
+              <label>VAD &amp; Anti-Skip Chunking</label>
+              <div class="row">
+                <select id="useVad">
+                  <option value="true" selected>VAD: ON (speech)</option>
+                  <option value="false">VAD: OFF (music)</option>
+                </select>
+                <select id="vocalChunking">
+                  <option value="false" selected>Chunking: OFF</option>
+                  <option value="true">Vocal-Energy Chunks: ON</option>
+                </select>
+              </div>
             </div>
             <div>
               <label>Max CPL / Max CPS</label>
@@ -283,6 +293,24 @@
             </div>
           </div>
           <div id="qaBanner" class="qa-banner mt-12">No cues loaded yet.</div>
+
+          <hr class="sep" />
+          <h3>✨ Local-First Online Reinforcement</h3>
+          <p class="hint">Run locally first, then optionally repair ONLY skipped gaps &amp; low-confidence clips or polish misheard text online. (Configure keys/GPU in Tab 5; every action supports Undo.)</p>
+          <div class="row">
+            <select id="reinforceProvider">
+              <option value="gemini" selected>Gemini Audio / LLM (best for music &amp; multilingual)</option>
+              <option value="groq">Groq Whisper large-v3-turbo (audio repair)</option>
+              <option value="remote_gpu">Remote GPU Worker (Colab / Kaggle / RunPod)</option>
+              <option value="openai">OpenAI-Compatible LLM (text polish only)</option>
+            </select>
+          </div>
+          <div class="btn-group mt-8">
+            <button class="btn small secondary" id="btnInspectGaps">🔍 Detect Gaps &amp; Weak Clips</button>
+            <button class="btn small primary" id="btnReinforceAudio">🎙️ Repair Gaps/Weak Audio</button>
+            <button class="btn small secondary" id="btnReinforceText">✍️ Polish Draft Text</button>
+          </div>
+          <div id="reinforceStatus" class="hint mt-8"></div>
         </div>
 
         <div class="card cues-card">
@@ -413,7 +441,8 @@
           <div id="backendBadges" class="chip-list"></div>
           <div class="btn-group mt-12">
             <button class="btn primary" data-install="asr">Install ASR (faster-whisper)</button>
-            <button class="btn secondary" data-install="music">Install Music Separator (demucs + torch)</button>
+            <button class="btn secondary" data-install="mdx">Install Offline MDX-Net ONNX (audio-separator)</button>
+            <button class="btn secondary" data-install="music">Install Demucs (PyTorch)</button>
             <button class="btn secondary" data-install="align">Install Known-Lyrics Aligner (stable-ts)</button>
           </div>
           <pre id="installLogs" class="log-box mt-12"></pre>
@@ -421,6 +450,56 @@
           <h3 class="mt-16">Cached Jobs</h3>
           <div id="storageJobs" class="job-list"></div>
         </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="row between">
+          <h2>☁ Portable Cloud APIs &amp; Remote GPU Worker (<code>_runtime/secrets.json</code>)</h2>
+          <span id="secretsBadge" class="pill">Portable &amp; Git-Ignored</span>
+        </div>
+        <p class="hint">All keys &amp; remote GPU URLs stay strictly inside <code>_runtime/secrets.json</code> (disposed automatically if you delete <code>_runtime/</code>). Leave blank to stay 100% offline.</p>
+        <div class="form-grid">
+          <div>
+            <label>Gemini API Key <span id="geminiMask" class="muted"></span></label>
+            <input id="secGeminiKey" type="password" placeholder="AIza... (for Gemini Audio & Text Polish)" />
+          </div>
+          <div>
+            <label>Gemini Model</label>
+            <input id="secGeminiModel" type="text" value="gemini-2.5-flash" />
+          </div>
+          <div>
+            <label>Groq API Key <span id="groqMask" class="muted"></span></label>
+            <input id="secGroqKey" type="password" placeholder="gsk_... (for 5s Whisper large-v3-turbo)" />
+          </div>
+          <div>
+            <label>Groq Whisper Model</label>
+            <input id="secGroqModel" type="text" value="whisper-large-v3-turbo" />
+          </div>
+          <div>
+            <label>OpenAI-Compatible API Key <span id="openaiMask" class="muted"></span></label>
+            <input id="secOpenaiKey" type="password" placeholder="sk-... (optional text polish)" />
+          </div>
+          <div>
+            <label>OpenAI-Compatible Base URL &amp; Model</label>
+            <div class="row">
+              <input id="secOpenaiUrl" type="text" value="https://api.openai.com/v1" />
+              <input id="secOpenaiModel" type="text" value="gpt-4o-mini" style="width:150px" />
+            </div>
+          </div>
+          <div>
+            <label>Remote GPU Worker URL (Colab / Kaggle / RunPod)</label>
+            <input id="secRemoteUrl" type="text" placeholder="https://xxxx.trycloudflare.com or https://pod-8899.proxy.runpod.net" />
+          </div>
+          <div>
+            <label>Remote GPU Auth Token <span id="remoteMask" class="muted"></span></label>
+            <input id="secRemoteToken" type="password" placeholder="Bearer token printed by worker notebook" />
+          </div>
+        </div>
+        <div class="btn-group mt-12">
+          <button class="btn primary" id="btnSaveSecrets">💾 Save to _runtime/secrets.json</button>
+          <button class="btn secondary" id="btnTestRemoteGpu">🚀 Test Remote GPU Connection</button>
+        </div>
+        <div id="remoteGpuStatus" class="hint mt-8"></div>
       </div>
 
       <div class="card mt-16">

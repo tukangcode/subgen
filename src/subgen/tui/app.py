@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from subgen.asr.reinforce import find_repair_windows, reinforce_audio_windows, reinforce_text_polish
+from subgen.asr.remote_gpu import check_remote_gpu
 from subgen.config import SubgenConfig
 from subgen.export.metadata import ReleaseMetadata
 from subgen.export.mux import mux_softsub
@@ -25,7 +27,17 @@ from subgen.utils.cache import (
     list_cached_jobs,
 )
 from subgen.utils.hardware import detect_hardware
-from subgen.utils.paths import CACHE_DIR, OUTPUT_DIR, PROJECT_ROOT, configure_portable_env, storage_summary
+from subgen.utils.paths import (
+    CACHE_DIR,
+    OUTPUT_DIR,
+    PROJECT_ROOT,
+    configure_portable_env,
+    from_portable_rel,
+    load_secrets,
+    mask_secrets,
+    save_secrets,
+    storage_summary,
+)
 
 MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
 
@@ -86,6 +98,7 @@ class SubgenTUI:
         self.speed_profile: str = "fast"  # ultra_fast | fast | accurate
         self.beam_size: int = 1
         self.word_timestamps: bool = True
+        self.vocal_chunking: bool = False
         self.asr_backend: str = "auto"
         self.language: str = "auto"
         self.separator: str = "none"
@@ -182,8 +195,8 @@ class SubgenTUI:
             print(f"  {BOLD}c.{RESET} Whisper model size           : {self.model_size}")
             print(f"  {BOLD}d.{RESET} Whisper speed profile        : {self.speed_profile} (beam={self.beam_size}, word_ts={self.word_timestamps})")
             print(f"  {BOLD}e.{RESET} Language                     : {self.language}")
-            print(f"  {BOLD}f.{RESET} Vocal separator              : {self.separator}")
-            print(f"  {BOLD}g.{RESET} ASR backend                  : {self.asr_backend} (auto / faster_whisper / whisper_cpp)")
+            print(f"  {BOLD}f.{RESET} Vocal separator & chunking   : {self.separator} (chunked={self.vocal_chunking})")
+            print(f"  {BOLD}g.{RESET} ASR backend                  : {self.asr_backend} (auto/faster_whisper/whisper_cpp/gemini/groq/remote_gpu)")
             print(f"  {BOLD}h.{RESET} Whisper initial prompt       : {(self.initial_prompt[:45] + '...') if len(self.initial_prompt) > 45 else (self.initial_prompt or '(none)')}")
             print(f"  {BOLD}{GREEN}r.{RESET} RUN PIPELINE NOW (cached stages reused)")
             print(f"  {BOLD}{YELLOW}F.{RESET} FORCE RE-RUN (ignore stage cache)")
@@ -220,13 +233,15 @@ class SubgenTUI:
                         self.speed_profile = "fast"
                         self.beam_size = 1
                         self.word_timestamps = True
-                        self.separator = "ffmpeg_bandpass"
+                        self.separator = "mdx_onnx"
+                        self.vocal_chunking = True
                     else:
                         self.model_size = "base"
                         self.speed_profile = "fast"
                         self.beam_size = 1
                         self.word_timestamps = True
                         self.separator = "none"
+                        self.vocal_chunking = False
             elif ch == "c":
                 self.model_size = _ask(
                     "Model (tiny / tiny.en / base / base.en / distil-small.en / small / medium / large-v3-turbo)",
@@ -254,10 +269,12 @@ class SubgenTUI:
             elif ch == "e":
                 self.language = _ask("Language (auto, en, id, ja, ru, zh, ko, ...)", self.language)
             elif ch == "f":
-                self.separator = _ask("Separator (none / ffmpeg_bandpass / demucs)", self.separator)
+                self.separator = _ask("Separator (none / ffmpeg_bandpass / mdx_onnx / demucs)", self.separator)
+                vc = _ask("Enable vocal-energy chunking for long songs? (y/n)", "y" if self.vocal_chunking else "n").lower()
+                self.vocal_chunking = vc.startswith("y")
             elif ch == "g":
-                bk = _ask("ASR backend (auto / faster_whisper / whisper_cpp)", self.asr_backend).lower()
-                if bk in ("auto", "faster_whisper", "whisper_cpp"):
+                bk = _ask("ASR backend (auto / faster_whisper / whisper_cpp / gemini / groq / remote_gpu)", self.asr_backend).lower()
+                if bk in ("auto", "faster_whisper", "whisper_cpp", "gemini", "groq", "remote_gpu"):
                     self.asr_backend = bk
             elif ch == "h":
                 self.initial_prompt = _ask("Initial prompt / glossary hint (blank to clear)", self.initial_prompt)
@@ -276,6 +293,7 @@ class SubgenTUI:
                 "speed_profile": self.speed_profile,
                 "beam_size": self.beam_size,
                 "word_timestamps": self.word_timestamps,
+                "vocal_chunking": self.vocal_chunking,
                 "asr_backend": self.asr_backend,
                 "language": self.language,
                 "separator": self.separator,
@@ -438,7 +456,7 @@ class SubgenTUI:
             print(_hr())
             print(
                 f"  {BOLD}e <n>{RESET} Edit  | {BOLD}t <n>{RESET} Timing | {BOLD}sp <n>{RESET} Split | {BOLD}mg <n>{RESET} Merge↓ | {BOLD}d <n>{RESET} Del\n"
-                f"  {BOLD}a{RESET} Add Cue | {BOLD}sh <sec>{RESET} Shift All | {BOLD}fr{RESET} Find/Replace | {BOLD}qa{RESET} QA Check | {BOLD}u{RESET} Undo\n"
+                f"  {BOLD}a{RESET} Add Cue | {BOLD}sh <sec>{RESET} Shift All | {BOLD}fr{RESET} Find/Replace | {BOLD}qa{RESET} QA | {BOLD}rf{RESET} Reinforce Online | {BOLD}u{RESET} Undo\n"
                 f"  {BOLD}n/p{RESET} Next/Prev Page | {BOLD}s{RESET} Save to Cache | {BOLD}0{RESET} Back"
             )
             cmd = _ask("Editor command", "0").strip()
@@ -526,6 +544,8 @@ class SubgenTUI:
                 for w in self.qa["warnings"][:20]:
                     print(f"  {YELLOW}Cue #{w['cue']}{RESET} [{w['type']}] {w['detail']}")
                 _pause()
+            elif op == "rf":
+                self._tui_reinforce()
             elif op == "u":
                 if self.undo_stack:
                     self.cues = self.undo_stack.pop()
@@ -536,6 +556,55 @@ class SubgenTUI:
                 else:
                     print(f"{YELLOW}No active job_id yet — use Step 4 to export directly.{RESET}")
                 _pause()
+
+    def _tui_reinforce(self) -> None:
+        print(f"\n{BOLD}{CYAN}Local-First Online Reinforcement{RESET}")
+        print("  1. Detect skipped active-audio gaps & weak clips")
+        print("  2. Repair skipped gaps & weak clips (Audio: gemini / groq / remote_gpu)")
+        print("  3. Polish subtitle text only (LLM: gemini / openai — keeps timestamps)")
+        ch = _ask("Choose [1-3]", "0")
+        audio_wav: Path | None = None
+        if self.job_id:
+            cache = StageCache(CACHE_DIR, self.job_id)
+            if cache.exists("sep_meta.json"):
+                meta = cache.read_json("sep_meta.json")
+                vp = from_portable_rel(str(meta.get("vocals_path", "")), cache.dir)
+                if vp.exists():
+                    audio_wav = vp
+            if audio_wav is None and cache.exists("audio_16k.wav"):
+                audio_wav = cache.path("audio_16k.wav")
+        try:
+            if ch == "1":
+                if not audio_wav:
+                    print(f"{YELLOW}Run Step 1 first so cached audio exists.{RESET}")
+                else:
+                    wins = find_repair_windows(audio_wav, self.cues, qa=self.qa)
+                    print(f"Detected {len(wins)} repair window(s):")
+                    for w in wins:
+                        print(f"  [{w['start']:.1f}s -> {w['end']:.1f}s] {w['reason']}")
+            elif ch == "2":
+                if not audio_wav:
+                    print(f"{YELLOW}Run Step 1 first so cached audio exists.{RESET}")
+                else:
+                    prov = _ask("Audio repair provider (gemini / groq / remote_gpu)", "gemini").lower()
+                    res = reinforce_audio_windows(
+                        audio_wav, self.cues, provider=prov, mode=self.mode, language=self.language, qa=self.qa, reference_lyrics=self.reference_lyrics
+                    )
+                    if res["repaired_windows"] > 0:
+                        self._push_undo()
+                        self.cues = res["cues"]
+                    print(f"{GREEN}{res['message']}{RESET}")
+            elif ch == "3":
+                prov = _ask("Text polish provider (gemini / openai)", "gemini").lower()
+                res = reinforce_text_polish(
+                    self.cues, provider=prov, reference_lyrics=self.reference_lyrics, title=self.metadata.title, artist=self.metadata.artist, language=self.metadata.language
+                )
+                self._push_undo()
+                self.cues = res["cues"]
+                print(f"{GREEN}{res['message']}{RESET}")
+        except Exception as exc:
+            print(f"{RED}Reinforcement failed: {exc}{RESET}")
+        _pause()
 
     # ── SCREEN 4: METADATA & RELEASE ─────────────────────────────────────────
     def screen_release(self) -> None:
@@ -626,6 +695,7 @@ class SubgenTUI:
             print(f"  {BOLD}2.{RESET} Clean ALL stage cache")
             print(f"  {BOLD}3.{RESET} Delete downloaded AI models & pip cache")
             print(f"  {BOLD}4.{RESET} Read GUIDE.md / Termux Notes")
+            print(f"  {BOLD}5.{RESET} Configure Portable Cloud Keys & Remote GPU (_runtime/secrets.json)")
             print(f"  {BOLD}0.{RESET} Back")
             ch = _ask("Choose", "0")
             if ch == "0":
@@ -650,6 +720,35 @@ class SubgenTUI:
                     guide = PROJECT_ROOT / "GUIDE.md"
                 if guide.exists():
                     print("\n" + guide.read_text(encoding="utf-8")[:3500])
+                _pause()
+            elif ch == "5":
+                sec = mask_secrets(load_secrets())
+                print(f"\n{BOLD}Portable Secrets ({sec['secrets_path']}):{RESET}")
+                print(f"  Gemini : {sec['gemini_masked'] or '(not set)'} ({sec['gemini_model']})")
+                print(f"  Groq   : {sec['groq_masked'] or '(not set)'} ({sec['groq_model']})")
+                print(f"  OpenAI : {sec['openai_masked'] or '(not set)'} ({sec['openai_base_url']} / {sec['openai_model']})")
+                print(f"  GPU    : {sec['remote_gpu_url'] or '(not set)'} (token: {sec['remote_gpu_token_masked'] or 'none'})")
+                act = _ask("Action (edit / test-gpu / back)", "back").lower()
+                if act == "edit":
+                    g_key = _ask("Gemini API Key (blank to keep)", "")
+                    q_key = _ask("Groq API Key (blank to keep)", "")
+                    r_url = _ask("Remote GPU Worker URL", sec["remote_gpu_url"])
+                    r_tok = _ask("Remote GPU Auth Token (blank to keep)", "")
+                    save_secrets(
+                        {
+                            "gemini_api_key": g_key or "__KEEP__",
+                            "groq_api_key": q_key or "__KEEP__",
+                            "remote_gpu_url": r_url,
+                            "remote_gpu_token": r_tok or "__KEEP__",
+                        }
+                    )
+                    print(f"{GREEN}Saved to _runtime/secrets.json.{RESET}")
+                elif act == "test-gpu":
+                    try:
+                        info = check_remote_gpu()
+                        print(f"{GREEN}Connected! {info}{RESET}")
+                    except Exception as exc:
+                        print(f"{RED}Failed: {exc}{RESET}")
                 _pause()
 
     # ── SCREEN 6: RESUME JOB ─────────────────────────────────────────────────

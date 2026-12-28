@@ -11,13 +11,16 @@ E:\subgen\
 ├── clean_cache.bat         <- Quick interactive cleaner / full runtime disposer
 ├── GUIDE.md                <- This manual (also readable inside GUI Tab 5)
 ├── output\                 <- Default final release exports (.srt, .vtt, .ass, .lrc, .mkv)
-└── _runtime\               <- ALL disposable dependencies, models, tools, and caches!
-    ├── venv\               <- Isolated Python packages (faster-whisper, demucs, torch)
+└── _runtime\               <- ALL disposable dependencies, models, tools, secrets, and caches!
+    ├── venv\               <- Isolated Python packages (faster-whisper, audio-separator, demucs)
+    ├── secrets.json        <- Portable API keys & Remote GPU URL/Token (git-ignored!)
     ├── models\
-    │   ├── huggingface\hub\ <- Downloaded Whisper CTranslate2 models
-    │   └── torch\hub\       <- Downloaded Demucs / Silero VAD checkpoints
-    ├── tools\              <- Optional drop-in folder for portable ffmpeg.exe & ffprobe.exe
-    ├── cache\              <- Per-file cached WAVs, vocals, transcripts, QA reports
+    │   ├── huggingface\hub\     <- Downloaded Whisper CTranslate2 models
+    │   ├── audio_separator\     <- Downloaded MDX-Net ONNX vocal separator models
+    │   ├── whisper_cpp\         <- Downloaded GGML models (Termux / ARM64)
+    │   └── torch\hub\           <- Downloaded Demucs / Silero VAD checkpoints
+    ├── tools\              <- Optional drop-in folder for portable ffmpeg.exe & whisper-cli
+    ├── cache\              <- Per-file cached WAVs, vocals, transcripts (relative paths: survives E:\ <-> F:\!)
     └── pip_cache\          <- Temporary wheel download cache
 ```
 
@@ -114,6 +117,12 @@ Before manually fixing typos in a song, check if official or synced lyrics alrea
    - `.json` (full archive with metadata, word timings, and QA report)
 5. Optional **Lossless Video Mux**: Package finalized softsubs + container metadata directly into a release `.mkv` or `.mp4` with FFmpeg `-c copy` (instant, zero quality loss!).
 
-### Step 5 — Storage, Cache & Maintenance
+### Step 5 — Storage, Cloud Reinforcement & Remote GPU
 - Check exact disk usage for `venv`, `models`, `cache`, `tools`, and `pip_cache`.
 - Clean heavy WAVs while keeping transcripts, wipe all cache, or delete downloaded models anytime.
+- **100% Offline Music Upgrade**: Click **Install Offline MDX-Net ONNX (`audio-separator`)** to strip 90–95% of drums/instruments on CPU, and enable **Vocal-Energy Chunks: ON** in Step 1 so long songs never skip verses.
+- **Local-First + Online Reinforcement**:
+  1. Generate a free local draft in Step 1.
+  2. Configure Gemini, Groq, OpenAI-compatible, or a Remote GPU Worker (Colab/Kaggle/RunPod) in Tab 5 (`_runtime\secrets.json`).
+  3. In Step 3 (Manual Editor), click **Detect Gaps & Weak Clips** → **Repair Gaps/Weak Audio** (sends *only* broken clips!) or **Polish Draft Text** (fixes mishearings while keeping timestamps).
+  4. See `worker/WORKER_GUIDE.md` to boot a free T4 GPU worker on Colab/Kaggle in 2 clicks.

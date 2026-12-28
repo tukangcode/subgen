@@ -69,6 +69,7 @@ def detect_hardware() -> HardwareReport:
         installed_backends={
             "faster_whisper": _has_module("faster_whisper"),
             "whisper_cpp": whisper_cli is not None,
+            "mdx_onnx": _has_module("audio_separator"),
             "silero_vad": _has_module("silero_vad"),
             "demucs": _has_module("demucs"),
             "stable_ts": _has_module("stable_whisper"),

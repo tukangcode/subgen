@@ -13,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from subgen.asr.reinforce import find_repair_windows, reinforce_audio_windows, reinforce_text_polish
+from subgen.asr.remote_gpu import check_remote_gpu
 from subgen.config import SubgenConfig
 from subgen.export.metadata import ReleaseMetadata
 from subgen.export.mux import mux_softsub
@@ -22,6 +24,7 @@ from subgen.lyrics.online import (
     parse_lrc,
     search_lrclib,
 )
+from subgen.media.ingest import extract_wav
 from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline
 from subgen.post.qa import build_qa_report
 from subgen.utils.cache import (
@@ -32,7 +35,17 @@ from subgen.utils.cache import (
     list_cached_jobs,
 )
 from subgen.utils.hardware import detect_hardware
-from subgen.utils.paths import CACHE_DIR, OUTPUT_DIR, PROJECT_ROOT, configure_portable_env, storage_summary
+from subgen.utils.paths import (
+    CACHE_DIR,
+    OUTPUT_DIR,
+    PROJECT_ROOT,
+    configure_portable_env,
+    from_portable_rel,
+    load_secrets,
+    mask_secrets,
+    save_secrets,
+    storage_summary,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".opus"}
@@ -93,6 +106,11 @@ class _TaskManager:
                         if "word_timestamps" in payload and payload["word_timestamps"] is not None
                         else None
                     ),
+                    "vocal_chunking": (
+                        bool(payload["vocal_chunking"])
+                        if "vocal_chunking" in payload and payload["vocal_chunking"] is not None
+                        else None
+                    ),
                     "separator": payload.get("separator"),
                     "separate_vocals": bool(payload.get("separator") not in (None, "", "none")),
                     "use_vad": bool(payload.get("use_vad", True)),
@@ -133,7 +151,7 @@ class _TaskManager:
         return True
 
     def start_install(self, extra: str) -> bool:
-        allowed = {"asr", "music", "vad", "align", "dev"}
+        allowed = {"asr", "mdx", "music", "vad", "align", "dev"}
         if extra not in allowed:
             raise ValueError(f"Unsupported backend extra: {extra}")
         with self._lock:
@@ -263,6 +281,27 @@ class SubgenHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8")
         return json.loads(body) if body else {}
 
+    def _resolve_job_audio(self, body: dict[str, Any]) -> Path:
+        job_id = str(body.get("job_id") or "")
+        if job_id:
+            cache = StageCache(CACHE_DIR, job_id)
+            if cache.exists("sep_meta.json"):
+                try:
+                    meta = cache.read_json("sep_meta.json")
+                    vp = from_portable_rel(str(meta.get("vocals_path", "")), cache.dir)
+                    if vp.exists():
+                        return vp
+                except Exception:
+                    pass
+            if cache.exists("audio_16k.wav"):
+                return cache.path("audio_16k.wav")
+        src = Path(str(body.get("source_path") or ""))
+        if src.exists():
+            tmp_cache = StageCache(CACHE_DIR, "adhoc_reinforce")
+            dst = tmp_cache.path("audio_16k.wav")
+            return extract_wav(src, dst, sample_rate=16000, channels=1)
+        raise FileNotFoundError("No cached audio WAV or source media file found for reinforcement.")
+
     def _serve_static(self, rel: str) -> None:
         clean = "index.html" if rel in ("", "/") else rel.lstrip("/")
         target = (STATIC_DIR / clean).resolve()
@@ -347,8 +386,11 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     {
                         "storage": storage_summary(),
                         "cached_jobs": list_cached_jobs(CACHE_DIR),
+                        "secrets": mask_secrets(load_secrets()),
                     }
                 )
+            elif path == "/api/secrets":
+                self._send_json(mask_secrets(load_secrets()))
             elif path == "/api/job/load":
                 job_id = (qs.get("job_id") or [""])[0]
                 cache = StageCache(CACHE_DIR, job_id)
@@ -479,6 +521,53 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     outputs.append(str(mux_out))
 
                 self._send_json({"outputs": outputs, "qa": qa})
+
+            elif path == "/api/secrets":
+                updated = save_secrets(body)
+                self._send_json(mask_secrets(updated))
+
+            elif path == "/api/remote-gpu/test":
+                url = str(body.get("remote_gpu_url") or "") or None
+                tok = body.get("remote_gpu_token")
+                if tok == "__KEEP__":
+                    tok = None
+                info = check_remote_gpu(url=url, token=tok)
+                self._send_json({"ok": True, "worker": info})
+
+            elif path == "/api/reinforce/inspect":
+                audio_wav = self._resolve_job_audio(body)
+                windows = find_repair_windows(
+                    audio_wav,
+                    body.get("cues") or [],
+                    qa=body.get("qa"),
+                    min_gap_s=float(body.get("min_gap_s") or 8.0),
+                )
+                self._send_json({"windows": windows, "count": len(windows)})
+
+            elif path == "/api/reinforce/audio":
+                audio_wav = self._resolve_job_audio(body)
+                res = reinforce_audio_windows(
+                    audio_wav=audio_wav,
+                    cues=body.get("cues") or [],
+                    provider=str(body.get("provider") or "gemini"),
+                    mode=str(body.get("mode") or "music"),
+                    language=str(body.get("language") or "auto"),
+                    qa=body.get("qa"),
+                    reference_lyrics=str(body.get("reference_lyrics") or ""),
+                    windows=body.get("windows"),
+                )
+                self._send_json(res)
+
+            elif path == "/api/reinforce/text":
+                res = reinforce_text_polish(
+                    cues=body.get("cues") or [],
+                    provider=str(body.get("provider") or "gemini"),
+                    reference_lyrics=str(body.get("reference_lyrics") or ""),
+                    title=str(body.get("title") or ""),
+                    artist=str(body.get("artist") or ""),
+                    language=str(body.get("language") or "auto"),
+                )
+                self._send_json(res)
 
             elif path == "/api/cache/clean":
                 action = str(body.get("action", "all_cache"))

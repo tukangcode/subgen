@@ -8,7 +8,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from subgen.asr.cloud import transcribe_gemini, transcribe_groq
+from subgen.asr.remote_gpu import transcribe_remote_gpu
 from subgen.config import SubgenConfig
+from subgen.media.chunking import detect_vocal_chunks
 from subgen.media.ingest import extract_wav
 from subgen.utils.hardware import detect_hardware
 from subgen.utils.paths import WHISPER_CPP_DIR, resolve_tool
@@ -152,12 +155,82 @@ def _transcribe_whisper_cpp(
     }
 
 
+def _decode_array_single(
+    model,
+    audio_array,
+    cfg: SubgenConfig,
+    language: str | None,
+    use_vad_flag: bool,
+    time_offset_s: float = 0.0,
+    progress_cb: TranscribeProgress | None = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    segs_iter, dec_info = model.transcribe(
+        audio_array,
+        language=language,
+        beam_size=max(1, cfg.beam_size),
+        best_of=max(1, cfg.best_of),
+        temperature=cfg.temperature,
+        initial_prompt=cfg.initial_prompt,
+        word_timestamps=bool(cfg.word_timestamps),
+        vad_filter=use_vad_flag,
+        vad_parameters={
+            "threshold": cfg.vad_threshold,
+            "min_speech_duration_ms": cfg.vad_min_speech_ms,
+            "min_silence_duration_ms": cfg.vad_min_silence_ms,
+            "speech_pad_ms": cfg.vad_pad_ms,
+        },
+        condition_on_previous_text=False,
+    )
+    total_dur = max(1.0, float(dec_info.duration or (len(audio_array) / 16000.0)))
+    out_segs: list[dict[str, Any]] = []
+    last_pct = 56
+    for seg in segs_iter:
+        words = [
+            {
+                "word": w.word,
+                "start": round(time_offset_s + float(w.start), 3),
+                "end": round(time_offset_s + float(w.end), 3),
+                "prob": round(float(w.probability), 3),
+            }
+            for w in (seg.words or [])
+        ]
+        out_segs.append(
+            {
+                "id": int(seg.id),
+                "start": round(time_offset_s + float(seg.start), 3),
+                "end": round(time_offset_s + float(seg.end), 3),
+                "text": seg.text.strip(),
+                "avg_logprob": round(float(seg.avg_logprob), 3),
+                "no_speech_prob": round(float(seg.no_speech_prob), 3),
+                "compression_ratio": round(float(seg.compression_ratio), 3),
+                "words": words,
+            }
+        )
+        if progress_cb and time_offset_s == 0.0:
+            frac = min(1.0, float(seg.end) / total_dur)
+            pct = 58 + int(frac * 30)
+            if pct >= last_pct + 4:
+                last_pct = pct
+                progress_cb(
+                    pct,
+                    f"Transcribing {seg.end:.0f}s / {total_dur:.0f}s ({len(out_segs)} segments)...",
+                )
+    return out_segs, dec_info
+
+
 def transcribe_audio(
     audio_wav: Path,
     cfg: SubgenConfig,
     progress_cb: TranscribeProgress | None = None,
 ) -> dict[str, Any]:
-    """Run faster-whisper (desktop) or whisper.cpp (Termux/ARM64) and return JSON-serializable transcript."""
+    """Route transcription across local (faster-whisper / whisper.cpp) and online/remote backends."""
+    if cfg.asr_backend == "groq":
+        return transcribe_groq(audio_wav, cfg, progress_cb=progress_cb)
+    if cfg.asr_backend == "gemini":
+        return transcribe_gemini(audio_wav, cfg, progress_cb=progress_cb)
+    if cfg.asr_backend == "remote_gpu":
+        return transcribe_remote_gpu(audio_wav, cfg, progress_cb=progress_cb)
+
     whisper_cli = resolve_tool("whisper-cli") or resolve_tool("whisper-cpp")
 
     if cfg.asr_backend == "whisper_cpp":
@@ -173,12 +246,16 @@ def transcribe_audio(
         if cfg.asr_backend == "auto" and whisper_cli:
             return _transcribe_whisper_cpp(audio_wav, cfg, whisper_cli, progress_cb=progress_cb)
         raise RuntimeError(
-            "No ASR engine installed. On Windows/Linux run setup_portable.bat (faster-whisper); "
-            "on Termux/Android run ./termux/setup_termux.sh (whisper.cpp)."
+            "No local ASR engine installed. On Windows/Linux run setup_portable.bat (faster-whisper); "
+            "on Termux/Android run ./termux/setup_termux.sh (whisper.cpp); or select groq / gemini / remote_gpu."
         )
 
     hw = detect_hardware()
-    compute_type = cfg.compute_type if hw.has_cuda else (cfg.compute_type if cfg.compute_type in ("int8", "float32") else "int8")
+    compute_type = (
+        cfg.compute_type
+        if hw.has_cuda
+        else (cfg.compute_type if cfg.compute_type in ("int8", "float32") else "int8")
+    )
     threads = cfg.cpu_threads if cfg.cpu_threads > 0 else max(1, hw.cpu_count)
     language = None if cfg.language in ("auto", "", None) else cfg.language
 
@@ -195,67 +272,59 @@ def transcribe_audio(
         cpu_threads=threads,
     )
 
-    # Load 16kHz PCM16 WAV directly as float32 numpy array -> bypasses PyAV metadata_errors bug!
     audio_array = _load_wav_float32_16k(audio_wav)
+    total_audio_s = len(audio_array) / 16000.0
 
-    def _run_decode(use_vad_flag: bool):
-        segs_iter, dec_info = model.transcribe(
-            audio_array,
-            language=language,
-            beam_size=max(1, cfg.beam_size),
-            best_of=max(1, cfg.best_of),
-            temperature=cfg.temperature,
-            initial_prompt=cfg.initial_prompt,
-            word_timestamps=bool(cfg.word_timestamps),
-            vad_filter=use_vad_flag,
-            vad_parameters={
-                "threshold": cfg.vad_threshold,
-                "min_speech_duration_ms": cfg.vad_min_speech_ms,
-                "min_silence_duration_ms": cfg.vad_min_silence_ms,
-                "speech_pad_ms": cfg.vad_pad_ms,
-            },
-            condition_on_previous_text=False,
-        )
-        total_dur = max(1.0, float(dec_info.duration or (len(audio_array) / 16000.0)))
-        out_segs: list[dict[str, Any]] = []
-        last_pct = 56
-        for seg in segs_iter:
-            words = [
-                {
-                    "word": w.word,
-                    "start": round(float(w.start), 3),
-                    "end": round(float(w.end), 3),
-                    "prob": round(float(w.probability), 3),
-                }
-                for w in (seg.words or [])
-            ]
-            out_segs.append(
-                {
-                    "id": int(seg.id),
-                    "start": round(float(seg.start), 3),
-                    "end": round(float(seg.end), 3),
-                    "text": seg.text.strip(),
-                    "avg_logprob": round(float(seg.avg_logprob), 3),
-                    "no_speech_prob": round(float(seg.no_speech_prob), 3),
-                    "compression_ratio": round(float(seg.compression_ratio), 3),
-                    "words": words,
-                }
-            )
-            if progress_cb:
-                frac = min(1.0, float(seg.end) / total_dur)
-                pct = 58 + int(frac * 30)
-                if pct >= last_pct + 4:
-                    last_pct = pct
+    # Vocal-energy chunking for long music/singing tracks prevents 60s skipped verses!
+    if cfg.vocal_chunking and total_audio_s > 50.0:
+        chunks = detect_vocal_chunks(audio_wav)
+        if len(chunks) > 1:
+            all_segs: list[dict[str, Any]] = []
+            detected_lang = cfg.language
+            lang_prob = 0.9
+            for idx, (c_start, c_end) in enumerate(chunks, start=1):
+                if progress_cb:
+                    pct = 58 + int(((idx - 1) / len(chunks)) * 30)
                     progress_cb(
                         pct,
-                        f"Transcribing {seg.end:.0f}s / {total_dur:.0f}s ({len(out_segs)} segments)...",
+                        f"Chunk {idx}/{len(chunks)} ({c_start:.0f}s–{c_end:.0f}s) — preventing skipped verses...",
                     )
-        return out_segs, dec_info
+                s_idx = max(0, int(c_start * 16000))
+                e_idx = min(len(audio_array), int(c_end * 16000))
+                chunk_arr = audio_array[s_idx:e_idx]
+                if len(chunk_arr) < 1600:
+                    continue
+                c_segs, c_info = _decode_array_single(
+                    model, chunk_arr, cfg, language, use_vad_flag=False, time_offset_s=c_start
+                )
+                if idx == 1 and getattr(c_info, "language", None):
+                    detected_lang = c_info.language
+                    lang_prob = round(float(c_info.language_probability), 3)
+                # Trim overlap duplicates from previous chunk
+                for seg in c_segs:
+                    if all_segs and seg["start"] < all_segs[-1]["end"] - 0.35:
+                        continue
+                    all_segs.append(seg)
 
-    segments, info = _run_decode(cfg.use_vad)
+            for i, seg in enumerate(all_segs, start=1):
+                seg["id"] = i
+            return {
+                "language": detected_lang,
+                "language_probability": lang_prob,
+                "duration": round(total_audio_s, 3),
+                "model_size": cfg.model_size,
+                "speed_profile": cfg.speed_profile,
+                "beam_size": cfg.beam_size,
+                "word_timestamps": cfg.word_timestamps,
+                "vocal_chunking": True,
+                "segments": all_segs,
+            }
+
+    segments, info = _decode_array_single(
+        model, audio_array, cfg, language, use_vad_flag=cfg.use_vad, progress_cb=progress_cb
+    )
 
     # Smart fallback: Silero VAD often rejects singing/music or keeps only 1-2s of noise
-    total_audio_s = len(audio_array) / 16000.0
     spoken_s = sum(max(0.0, float(s["end"]) - float(s["start"])) for s in segments)
     vad_too_sparse = (not segments) or (total_audio_s > 20.0 and len(segments) <= 2 and spoken_s < 4.0)
     if cfg.use_vad and vad_too_sparse and total_audio_s > 3.0 and float(abs(audio_array).max()) > 0.01:
@@ -264,7 +333,9 @@ def transcribe_audio(
                 60,
                 f"VAD kept almost no audio ({spoken_s:.1f}s / {total_audio_s:.0f}s — likely music/singing) — retrying without VAD...",
             )
-        retry_segs, retry_info = _run_decode(False)
+        retry_segs, retry_info = _decode_array_single(
+            model, audio_array, cfg, language, use_vad_flag=False, progress_cb=progress_cb
+        )
         if len(retry_segs) > len(segments):
             segments, info = retry_segs, retry_info
 
@@ -276,5 +347,6 @@ def transcribe_audio(
         "speed_profile": cfg.speed_profile,
         "beam_size": cfg.beam_size,
         "word_timestamps": cfg.word_timestamps,
+        "vocal_chunking": False,
         "segments": segments,
     }

@@ -81,13 +81,16 @@ document.querySelectorAll('input[name="mode"]').forEach((r) => {
     if (r.value === "fast") {
       $("modelSize").value = "tiny";
       $("separator").value = "none";
+      $("useVad").value = "true";
+      $("vocalChunking").value = "false";
       $("maxCpl").value = "42";
       $("maxCps").value = "19";
       applySpeedUi("ultra_fast");
     } else if (r.value === "music") {
       $("modelSize").value = "small";
-      $("separator").value = "ffmpeg_bandpass";
+      $("separator").value = "mdx_onnx";
       $("useVad").value = "false";
+      $("vocalChunking").value = "true";
       $("maxCpl").value = "48";
       $("maxCps").value = "20";
       applySpeedUi("fast");
@@ -95,6 +98,7 @@ document.querySelectorAll('input[name="mode"]').forEach((r) => {
       $("modelSize").value = "base";
       $("separator").value = "none";
       $("useVad").value = "true";
+      $("vocalChunking").value = "false";
       $("maxCpl").value = "42";
       $("maxCps").value = "18";
       applySpeedUi("fast");
@@ -219,6 +223,7 @@ $("btnRun").onclick = async () => {
         language: $("language").value,
         separator: $("separator").value,
         use_vad: $("useVad").value === "true",
+        vocal_chunking: $("vocalChunking").value === "true",
         max_cpl: Number($("maxCpl").value),
         max_cps: Number($("maxCps").value),
         initial_prompt: $("initialPrompt").value,
@@ -577,6 +582,91 @@ $("btnSaveEdits").onclick = async () => {
 
 $("btnGoRelease").onclick = () => switchTab("release");
 
+// TAB 3: LOCAL-FIRST ONLINE REINFORCEMENT
+$("btnInspectGaps").onclick = async () => {
+  if (!state.sourcePath && !state.jobId) return toast("Load a media file or cached job first.");
+  $("reinforceStatus").textContent = "Scanning audio energy vs cues for skipped gaps & weak spots...";
+  try {
+    const res = await api("/api/reinforce/inspect", {
+      method: "POST",
+      body: JSON.stringify({
+        job_id: state.jobId,
+        source_path: state.sourcePath,
+        cues: state.cues,
+        qa: state.qa,
+      }),
+    });
+    if (!res.count) {
+      $("reinforceStatus").textContent = "✓ No skipped active-audio gaps or low-confidence windows detected!";
+    } else {
+      const list = res.windows.map((w) => `[${w.start.toFixed(1)}s–${w.end.toFixed(1)}s: ${w.reason}]`).join("  ");
+      $("reinforceStatus").textContent = `Found ${res.count} repair window(s): ${list}`;
+    }
+  } catch (e) {
+    $("reinforceStatus").textContent = `Error: ${e.message}`;
+  }
+};
+
+$("btnReinforceAudio").onclick = async () => {
+  const provider = $("reinforceProvider").value;
+  if (provider === "openai") return toast("Select Gemini, Groq, or Remote GPU for audio repair.");
+  if (!state.sourcePath && !state.jobId) return toast("Load a media file or cached job first.");
+  $("reinforceStatus").textContent = `Repairing skipped gaps & weak clips via ${provider}...`;
+  try {
+    const res = await api("/api/reinforce/audio", {
+      method: "POST",
+      body: JSON.stringify({
+        job_id: state.jobId,
+        source_path: state.sourcePath,
+        cues: state.cues,
+        qa: state.qa,
+        provider,
+        mode: state.mode,
+        language: $("language").value,
+        reference_lyrics: $("referenceLyrics").value || "",
+      }),
+    });
+    if (res.repaired_windows > 0) {
+      pushUndo();
+      state.cues = res.cues;
+      renderCueTable();
+    }
+    $("reinforceStatus").textContent = res.message;
+    toast(res.message);
+  } catch (e) {
+    $("reinforceStatus").textContent = `Repair failed: ${e.message}`;
+    toast(e.message);
+  }
+};
+
+$("btnReinforceText").onclick = async () => {
+  let provider = $("reinforceProvider").value;
+  if (provider !== "gemini" && provider !== "openai") provider = "gemini";
+  if (!state.cues.length) return toast("No cues to polish.");
+  $("reinforceStatus").textContent = `Polishing subtitle text via ${provider} (preserving timestamps)...`;
+  try {
+    const res = await api("/api/reinforce/text", {
+      method: "POST",
+      body: JSON.stringify({
+        cues: state.cues,
+        provider,
+        reference_lyrics: $("referenceLyrics").value || "",
+        title: $("metaTitle").value.trim(),
+        artist: $("metaArtist").value.trim(),
+        language: $("metaLanguage").value.trim(),
+      }),
+    });
+    pushUndo();
+    state.cues = res.cues;
+    renderCueTable();
+    $("reinforceStatus").textContent = res.message;
+    toast(res.message);
+  } catch (e) {
+    $("reinforceStatus").textContent = `Polish failed: ${e.message}`;
+    toast(e.message);
+  }
+};
+
 // TAB 4: EXPORT RELEASE
 $("btnExportRelease").onclick = async () => {
   if (!state.cues.length) return toast("No cues to export.");
@@ -670,10 +760,70 @@ function renderStorageData(st, jobs, backends) {
   if (jobs) renderCachedJobs(jobs);
 }
 
+function renderSecretsUi(sec) {
+  if (!sec) return;
+  $("geminiMask").textContent = sec.gemini_configured ? `(saved: ${sec.gemini_masked})` : "(not set)";
+  $("secGeminiModel").value = sec.gemini_model || "gemini-2.5-flash";
+  $("groqMask").textContent = sec.groq_configured ? `(saved: ${sec.groq_masked})` : "(not set)";
+  $("secGroqModel").value = sec.groq_model || "whisper-large-v3-turbo";
+  $("openaiMask").textContent = sec.openai_configured ? `(saved: ${sec.openai_masked})` : "(not set)";
+  $("secOpenaiUrl").value = sec.openai_base_url || "https://api.openai.com/v1";
+  $("secOpenaiModel").value = sec.openai_model || "gpt-4o-mini";
+  $("secRemoteUrl").value = sec.remote_gpu_url || "";
+  $("remoteMask").textContent = sec.remote_gpu_token_masked ? `(saved: ${sec.remote_gpu_token_masked})` : "(none)";
+}
+
 async function refreshStorage() {
   const [st, status] = await Promise.all([api("/api/storage"), api("/api/status")]);
   renderStorageData(st.storage, st.cached_jobs, status.hardware.installed_backends);
+  renderSecretsUi(st.secrets);
 }
+
+$("btnSaveSecrets").onclick = async () => {
+  const payload = {
+    gemini_api_key: $("secGeminiKey").value.trim() || "__KEEP__",
+    gemini_model: $("secGeminiModel").value.trim(),
+    groq_api_key: $("secGroqKey").value.trim() || "__KEEP__",
+    groq_model: $("secGroqModel").value.trim(),
+    openai_api_key: $("secOpenaiKey").value.trim() || "__KEEP__",
+    openai_base_url: $("secOpenaiUrl").value.trim(),
+    openai_model: $("secOpenaiModel").value.trim(),
+    remote_gpu_url: $("secRemoteUrl").value.trim(),
+    remote_gpu_token: $("secRemoteToken").value.trim() || "__KEEP__",
+  };
+  try {
+    const res = await api("/api/secrets", { method: "POST", body: JSON.stringify(payload) });
+    $("secGeminiKey").value = "";
+    $("secGroqKey").value = "";
+    $("secOpenaiKey").value = "";
+    $("secRemoteToken").value = "";
+    renderSecretsUi(res);
+    toast("Saved portable settings to _runtime/secrets.json!");
+  } catch (e) {
+    toast(e.message);
+  }
+};
+
+$("btnTestRemoteGpu").onclick = async () => {
+  $("remoteGpuStatus").textContent = "Testing Remote GPU Worker...";
+  try {
+    const res = await api("/api/remote-gpu/test", {
+      method: "POST",
+      body: JSON.stringify({
+        remote_gpu_url: $("secRemoteUrl").value.trim(),
+        remote_gpu_token: $("secRemoteToken").value.trim() || "__KEEP__",
+      }),
+    });
+    const w = res.worker || {};
+    const g = w.gpu || {};
+    const eng = Object.entries(w.engines || {}).filter(([, v]) => v).map(([k]) => k).join(", ");
+    $("remoteGpuStatus").textContent = `✓ Connected! GPU: ${g.name || "Unknown"} (${g.vram_gb || 0} GB VRAM) • Engines: ${eng}`;
+    toast("Remote GPU Worker connected!");
+  } catch (e) {
+    $("remoteGpuStatus").textContent = `✕ ${e.message}`;
+    toast("Remote GPU check failed");
+  }
+};
 
 async function cleanCacheAction(action, jobId = null, audioOnly = false) {
   try {
