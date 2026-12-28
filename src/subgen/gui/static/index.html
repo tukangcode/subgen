@@ -96,19 +96,25 @@
               </select>
             </div>
             <div>
-              <label>Language</label>
-              <select id="language">
-                <option value="auto">Auto-detect</option>
-                <option value="en">English (en)</option>
-                <option value="id">Indonesian (id)</option>
-                <option value="ja">Japanese (ja)</option>
-                <option value="ru">Russian (ru)</option>
-                <option value="zh">Chinese (zh)</option>
-                <option value="ko">Korean (ko)</option>
-                <option value="es">Spanish (es)</option>
-                <option value="fr">French (fr)</option>
-                <option value="de">German (de)</option>
-              </select>
+              <label>Language &amp; Whisper Task</label>
+              <div class="row">
+                <select id="language">
+                  <option value="auto">Auto-detect</option>
+                  <option value="en">English (en)</option>
+                  <option value="ja">Japanese (ja)</option>
+                  <option value="ru">Russian (ru)</option>
+                  <option value="id">Indonesian (id)</option>
+                  <option value="es">Spanish (es)</option>
+                  <option value="zh">Chinese (zh)</option>
+                  <option value="ko">Korean (ko)</option>
+                  <option value="fr">French (fr)</option>
+                  <option value="de">German (de)</option>
+                </select>
+                <select id="whisperTask" class="compact" title="Offline Whisper task">
+                  <option value="transcribe" selected>Transcribe</option>
+                  <option value="translate">Offline → EN</option>
+                </select>
+              </div>
             </div>
             <div>
               <label>ASR Backend &amp; Precision</label>
@@ -307,9 +313,19 @@
             </div>
           </div>
 
-          <!-- Selected Cue Direct Editor -->
+          <!-- Selected Cue Direct Editor (Original + Translation + Romanization) -->
           <div class="selected-editor">
-            <textarea id="selCueText" rows="2" placeholder="Click a cue on the timeline or table to edit its text here... (Ctrl+Space plays/pauses while typing)"></textarea>
+            <div class="dual-edit-grid">
+              <div>
+                <label class="label-sm" style="margin-top:0">Original Lyric / Dialogue</label>
+                <textarea id="selCueText" rows="2" placeholder="Click a cue on the timeline or table to edit... (Ctrl+Space plays/pauses)"></textarea>
+              </div>
+              <div>
+                <label class="label-sm" style="margin-top:0">Manual / AI Translation</label>
+                <textarea id="selCueTrans" rows="2" placeholder="Type manual translation here, or use 🌐 AI Translate below..."></textarea>
+              </div>
+            </div>
+            <input id="selCueRom" class="mt-8" type="text" placeholder="Optional Romanization / Reading (Romaji / Pinyin / Cyrillic Latin)..." />
             <div class="row between mt-8 wrap">
               <div class="btn-group">
                 <span class="muted">In:</span>
@@ -415,7 +431,8 @@
                   <th>Start (s)</th>
                   <th>End (s)</th>
                   <th>Metrics</th>
-                  <th>Subtitle Text</th>
+                  <th>Original Text</th>
+                  <th>Translation (Manual / AI)</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -425,6 +442,50 @@
         </div>
 
         <div class="card tools-side-card">
+          <h3>🌐 AI Translation (JA / RU / ID / ES / ZH)</h3>
+          <p class="hint">Translates full song in context while locking timestamps. Supports Gemini, OpenRouter, OpenAI, and local OpenCode CLI.</p>
+          <label>AI Translator Provider</label>
+          <select id="translateProvider">
+            <option value="gemini" selected>Gemini API</option>
+            <option value="openrouter">OpenRouter (100+ models)</option>
+            <option value="openai">OpenAI-Compatible / Ollama</option>
+            <option value="opencode">OpenCode CLI (local agent)</option>
+          </select>
+          <div class="form-grid mt-8">
+            <div>
+              <label>Translate To</label>
+              <select id="translateTarget">
+                <option value="en" selected>English (en)</option>
+                <option value="id">Indonesian (id)</option>
+                <option value="ja">Japanese (ja)</option>
+                <option value="ru">Russian (ru)</option>
+                <option value="es">Spanish (es)</option>
+                <option value="zh">Chinese Simpl. (zh)</option>
+                <option value="zh-TW">Chinese Trad. (zh-TW)</option>
+                <option value="ko">Korean (ko)</option>
+                <option value="fr">French (fr)</option>
+                <option value="de">German (de)</option>
+              </select>
+            </div>
+            <div>
+              <label>Style</label>
+              <select id="translateStyle">
+                <option value="song_lyrics" selected>Song Lyrics (Poetic)</option>
+                <option value="natural_subtitles">Natural Subtitles</option>
+                <option value="literal">Literal</option>
+              </select>
+            </div>
+          </div>
+          <label>Optional Model Override <span class="muted">(OpenRouter / OpenCode)</span></label>
+          <input id="translateModelOverride" type="text" placeholder="Blank = default from Tab 5 (e.g. provider/model)" />
+          <label class="checkbox mt-8"><input type="checkbox" id="chkRomanize" /> Also generate Romaji / Pinyin / Cyrillic reading</label>
+          <div class="btn-group mt-8">
+            <button class="btn small primary" id="btnTranslateAll">🌐 Translate All Cues</button>
+            <button class="btn small ghost" id="btnSwapTrans" title="Swap Original and Translation text">⇄ Swap Orig/Trans</button>
+          </div>
+          <div id="translateStatus" class="hint mt-8"></div>
+
+          <hr class="sep" />
           <h3>Find &amp; Replace</h3>
           <div class="row">
             <input id="findText" type="text" placeholder="Find..." />
@@ -439,7 +500,9 @@
             <option value="gemini" selected>Gemini Audio / LLM (best for music &amp; multilingual)</option>
             <option value="groq">Groq Whisper large-v3-turbo (audio repair)</option>
             <option value="remote_gpu">Remote GPU Worker (Colab / Kaggle / RunPod)</option>
+            <option value="openrouter">OpenRouter LLM (text polish only)</option>
             <option value="openai">OpenAI-Compatible LLM (text polish only)</option>
+            <option value="opencode">OpenCode CLI (text polish only)</option>
           </select>
           <div class="btn-group mt-8">
             <button class="btn small secondary" id="btnInspectGaps">🔍 Detect Gaps</button>
@@ -475,8 +538,18 @@
         <div class="card">
           <h2>ASS Style &amp; Export Package</h2>
           <div class="form-grid">
-            <div><label>Font Name</label><input id="styleFont" type="text" value="Arial" /></div>
-            <div><label>Font Size</label><input id="styleSize" type="number" value="58" min="18" max="120" /></div>
+            <div>
+              <label>Subtitle Track Mode (Bilingual / Translated)</label>
+              <select id="exportTrack">
+                <option value="original">Original Only</option>
+                <option value="translation">Translation Only</option>
+                <option value="bilingual" selected>Bilingual (Original + Translation)</option>
+                <option value="trilingual">Trilingual (Original + Romaji/Reading + Translation)</option>
+              </select>
+            </div>
+            <div><label>Font Name <span class="muted">(CJK/Cyrillic safe)</span></label><input id="styleFont" type="text" value="Segoe UI" /></div>
+            <div><label>Font Size (Original)</label><input id="styleSize" type="number" value="56" min="18" max="120" /></div>
+            <div><label>Translation Color (.ass)</label><input id="styleTransColor" type="color" value="#ffd866" /></div>
             <div><label>Primary Color</label><input id="stylePrimary" type="color" value="#ffffff" /></div>
             <div><label>Karaoke Highlight</label><input id="styleSecondary" type="color" value="#ffff00" /></div>
             <div><label>Outline Color</label><input id="styleOutline" type="color" value="#000000" /></div>
@@ -579,6 +652,14 @@
             <input id="secGeminiModel" type="text" value="gemini-2.5-flash" />
           </div>
           <div>
+            <label>OpenRouter API Key <span id="openrouterMask" class="muted"></span></label>
+            <input id="secOpenrouterKey" type="password" placeholder="sk-or-... (100+ free &amp; paid translation models)" />
+          </div>
+          <div>
+            <label>OpenRouter Model</label>
+            <input id="secOpenrouterModel" type="text" value="google/gemini-2.0-flash-001" />
+          </div>
+          <div>
             <label>Groq API Key <span id="groqMask" class="muted"></span></label>
             <input id="secGroqKey" type="password" placeholder="gsk_... (for 5s Whisper large-v3-turbo)" />
           </div>
@@ -588,7 +669,7 @@
           </div>
           <div>
             <label>OpenAI-Compatible API Key <span id="openaiMask" class="muted"></span></label>
-            <input id="secOpenaiKey" type="password" placeholder="sk-... (optional text polish)" />
+            <input id="secOpenaiKey" type="password" placeholder="sk-... (OpenAI / DeepSeek / Ollama)" />
           </div>
           <div>
             <label>OpenAI-Compatible Base URL &amp; Model</label>
@@ -596,6 +677,19 @@
               <input id="secOpenaiUrl" type="text" value="https://api.openai.com/v1" />
               <input id="secOpenaiModel" type="text" value="gpt-4o-mini" style="width:150px" />
             </div>
+          </div>
+          <div>
+            <label>OpenCode CLI Default Model <span id="opencodeStatus" class="muted"></span></label>
+            <input id="secOpencodeModel" type="text" placeholder="Optional provider/model (blank = OpenCode default)" />
+          </div>
+          <div>
+            <label>Default AI Translate Provider</label>
+            <select id="secDefaultTranslate">
+              <option value="gemini" selected>Gemini</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="openai">OpenAI-Compatible</option>
+              <option value="opencode">OpenCode CLI</option>
+            </select>
           </div>
           <div>
             <label>Remote GPU Worker URL (Colab / Kaggle / RunPod)</label>

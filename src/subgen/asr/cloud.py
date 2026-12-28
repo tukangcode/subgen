@@ -428,4 +428,14 @@ def call_llm_json(prompt: str, provider: str = "gemini") -> Any:
         content = raw["choices"][0]["message"]["content"]
         return _extract_json_block(content)
 
+    if provider == "openrouter":
+        from subgen.translate.translator import _call_openrouter_json
+
+        return _call_openrouter_json(prompt)
+
+    if provider == "opencode":
+        from subgen.translate.translator import _call_opencode_json
+
+        return _call_opencode_json(prompt)
+
     raise ValueError(f"Unsupported text polish provider: {provider}")

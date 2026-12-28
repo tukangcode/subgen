@@ -273,18 +273,38 @@ function applyPipelineResult(res, autoOpenEditor = true) {
 
 function annotateBackendDropdown(backends, sec) {
   const sel = $("asrBackend");
-  if (!sel) return;
-  const labels = {
-    auto: `Auto Local (${backends.faster_whisper ? "faster-whisper ✓" : backends.whisper_cpp ? "whisper.cpp ✓" : "install in Tab 5"})`,
-    faster_whisper: `Local faster-whisper (int8 CPU — ${backends.faster_whisper ? "✓ Ready" : "○ Not installed"})`,
-    whisper_cpp: `Local whisper.cpp (Termux/C++ — ${backends.whisper_cpp ? "✓ Ready" : "○ Not installed"})`,
-    gemini: `☁ Gemini Audio API (${sec.gemini_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
-    groq: `☁ Groq Whisper large-v3-turbo (${sec.groq_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
-    remote_gpu: `🚀 Remote GPU Worker (${sec.remote_gpu_configured ? "✓ URL set" : "○ Set Colab/RunPod in Tab 5"})`,
-  };
-  Array.from(sel.options).forEach((opt) => {
-    if (labels[opt.value]) opt.textContent = labels[opt.value];
-  });
+  if (sel) {
+    const labels = {
+      auto: `Auto Local (${backends.faster_whisper ? "faster-whisper ✓" : backends.whisper_cpp ? "whisper.cpp ✓" : "install in Tab 5"})`,
+      faster_whisper: `Local faster-whisper (int8 CPU — ${backends.faster_whisper ? "✓ Ready" : "○ Not installed"})`,
+      whisper_cpp: `Local whisper.cpp (Termux/C++ — ${backends.whisper_cpp ? "✓ Ready" : "○ Not installed"})`,
+      gemini: `☁ Gemini Audio API (${sec.gemini_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
+      groq: `☁ Groq Whisper large-v3-turbo (${sec.groq_configured ? "✓ Key saved" : "○ Add key in Tab 5"})`,
+      remote_gpu: `🚀 Remote GPU Worker (${sec.remote_gpu_configured ? "✓ URL set" : "○ Set Colab/RunPod in Tab 5"})`,
+    };
+    Array.from(sel.options).forEach((opt) => {
+      if (labels[opt.value]) opt.textContent = labels[opt.value];
+    });
+  }
+
+  const trSel = $("translateProvider");
+  if (trSel) {
+    const trLabels = {
+      gemini: `Gemini API (${sec.gemini_configured ? "✓ Ready" : "○ Add key in Tab 5"})`,
+      openrouter: `OpenRouter 100+ models (${sec.openrouter_configured ? "✓ Ready" : "○ Add key in Tab 5"})`,
+      openai: `OpenAI-Compatible / Ollama (${sec.openai_configured ? "✓ Ready" : "○ Add key in Tab 5"})`,
+      opencode: `OpenCode CLI (${backends.opencode ? "✓ Installed" : "○ Not found on PATH"})`,
+    };
+    Array.from(trSel.options).forEach((opt) => {
+      if (trLabels[opt.value]) opt.textContent = trLabels[opt.value];
+    });
+    if (sec.default_translate_provider && trLabels[sec.default_translate_provider]) {
+      trSel.value = sec.default_translate_provider;
+    }
+  }
+  if ($("opencodeStatus")) {
+    $("opencodeStatus").textContent = backends.opencode ? "(✓ opencode detected)" : "(○ not on PATH)";
+  }
 }
 
 function renderCachedJobs(jobs) {
@@ -388,6 +408,7 @@ $("btnRun").onclick = async () => {
         beam_size: Number($("beamSize").value),
         word_timestamps: $("wordTimestamps").value === "true",
         language: $("language").value,
+        task: $("whisperTask").value,
         separator: $("separator").value,
         use_vad: $("useVad").value === "true",
         vocal_chunking: $("vocalChunking").value === "true",
@@ -648,7 +669,16 @@ function updatePlaybackUi(t) {
       break;
     }
   }
-  $("subtitleOverlay").textContent = activeIdx >= 0 ? state.cues[activeIdx].text : "";
+  const ov = $("subtitleOverlay");
+  if (activeIdx >= 0) {
+    const activeCue = state.cues[activeIdx];
+    const transHtml = activeCue.translation
+      ? `<span class="trans-line">${escapeHtml(activeCue.translation)}</span>`
+      : "";
+    ov.innerHTML = `${escapeHtml(activeCue.text)}${transHtml}`;
+  } else {
+    ov.innerHTML = "";
+  }
   document.querySelectorAll("#cueBody tr").forEach((tr, idx) => {
     tr.classList.toggle("active-cue", idx === activeIdx);
   });
@@ -820,7 +850,13 @@ function drawTimeline() {
       ctx.font = "12px Segoe UI, sans-serif";
       const lines = String(c.text || "").split("\n");
       ctx.fillText(lines[0] || "", x1 + 7, blockY + 36);
-      if (lines[1]) ctx.fillText(lines[1], x1 + 7, blockY + 54);
+      if (c.translation) {
+        ctx.fillStyle = "#fde68a";
+        ctx.font = "11px Segoe UI, sans-serif";
+        ctx.fillText(String(c.translation).replace(/\n/g, " "), x1 + 7, blockY + 55);
+      } else if (lines[1]) {
+        ctx.fillText(lines[1], x1 + 7, blockY + 54);
+      }
       ctx.restore();
     }
   });
@@ -984,12 +1020,16 @@ function syncInspectorFromSelection() {
   if (!c) {
     $("selectedCueBadge").textContent = "No cue selected";
     $("selCueText").value = "";
+    $("selCueTrans").value = "";
+    $("selCueRom").value = "";
     $("selCueStart").value = "0.000";
     $("selCueEnd").value = "0.000";
     return;
   }
   $("selectedCueBadge").textContent = `Cue #${state.selectedCueIdx + 1} (${(c.end - c.start).toFixed(2)}s)`;
-  $("selCueText").value = c.text;
+  $("selCueText").value = c.text || "";
+  $("selCueTrans").value = c.translation || "";
+  $("selCueRom").value = c.romanization || "";
   $("selCueStart").value = Number(c.start).toFixed(3);
   $("selCueEnd").value = Number(c.end).toFixed(3);
 }
@@ -1002,6 +1042,22 @@ $("selCueText").addEventListener("change", () => {
   c.words = [];
   renderCueTable();
   drawTimeline();
+});
+
+$("selCueTrans").addEventListener("change", () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  pushUndo();
+  c.translation = $("selCueTrans").value;
+  renderCueTable();
+  drawTimeline();
+});
+
+$("selCueRom").addEventListener("change", () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  pushUndo();
+  c.romanization = $("selCueRom").value;
 });
 
 $("selCueStart").addEventListener("change", () => {
@@ -1438,6 +1494,7 @@ function renderCueTable() {
         ${warns.map((w) => `<div class="badge-warn">${escapeHtml(w)}</div>`).join("")}
       </td>
       <td><textarea class="cue-text" rows="2">${escapeHtml(c.text)}</textarea></td>
+      <td><textarea class="cue-trans" rows="2" placeholder="Translation...">${escapeHtml(c.translation || "")}</textarea></td>
       <td>
         <div class="btn-group">
           <button class="btn small secondary" data-act="seek" title="Jump player here">▶</button>
@@ -1468,6 +1525,12 @@ function renderCueTable() {
       pushUndo();
       c.text = e.target.value;
       c.words = [];
+      syncInspectorFromSelection();
+      drawTimeline();
+    };
+    tr.querySelector(".cue-trans").onchange = (e) => {
+      pushUndo();
+      c.translation = e.target.value;
       syncInspectorFromSelection();
       drawTimeline();
     };
@@ -1584,6 +1647,58 @@ $("btnGoRelease").onclick = () => switchTab("release");
 
 applyEditorSettingsToUi();
 
+// TAB 3: AI TRANSLATION (GEMINI / OPENROUTER / OPENAI / OPENCODE)
+$("btnTranslateAll").onclick = async () => {
+  if (!state.cues.length) return toast("No cues loaded to translate.");
+  const provider = $("translateProvider").value;
+  const targetLang = $("translateTarget").value;
+  const style = $("translateStyle").value;
+  const includeRom = $("chkRomanize").checked;
+  const modelOverride = $("translateModelOverride").value.trim();
+  $("translateStatus").textContent = `Translating ${state.cues.length} cues to ${targetLang} via ${provider}...`;
+  try {
+    const res = await api("/api/translate", {
+      method: "POST",
+      body: JSON.stringify({
+        job_id: state.jobId,
+        cues: state.cues,
+        provider,
+        target_lang: targetLang,
+        source_lang: $("language").value,
+        style,
+        include_romanization: includeRom,
+        title: $("metaTitle").value.trim(),
+        artist: $("metaArtist").value.trim(),
+        model_override: modelOverride,
+      }),
+    });
+    pushUndo();
+    state.cues = res.cues;
+    renderCueTable();
+    $("translateStatus").textContent = `✓ ${res.message}`;
+    toast(res.message);
+  } catch (e) {
+    $("translateStatus").textContent = `✕ Translate failed: ${e.message}`;
+    toast(e.message);
+  }
+};
+
+$("btnSwapTrans").onclick = () => {
+  if (!state.cues.length) return;
+  pushUndo();
+  state.cues.forEach((c) => {
+    const orig = c.text || "";
+    const tr = c.translation || "";
+    if (tr) {
+      c.text = tr;
+      c.translation = orig;
+      c.words = [];
+    }
+  });
+  renderCueTable();
+  toast("Swapped Original ↔ Translation across all cues.");
+};
+
 // TAB 3: LOCAL-FIRST ONLINE REINFORCEMENT
 $("btnInspectGaps").onclick = async () => {
   if (!state.sourcePath && !state.jobId) return toast("Load a media file or cached job first.");
@@ -1643,7 +1758,7 @@ $("btnReinforceAudio").onclick = async () => {
 
 $("btnReinforceText").onclick = async () => {
   let provider = $("reinforceProvider").value;
-  if (provider !== "gemini" && provider !== "openai") provider = "gemini";
+  if (!["gemini", "openrouter", "openai", "opencode"].includes(provider)) provider = "gemini";
   if (!state.cues.length) return toast("No cues to polish.");
   $("reinforceStatus").textContent = `Polishing subtitle text via ${provider} (preserving timestamps)...`;
   try {
@@ -1685,10 +1800,12 @@ $("btnExportRelease").onclick = async () => {
     version: $("metaVersion").value.trim() || "1.0",
     license: $("metaLicense").value.trim(),
     comment: $("metaComment").value.trim(),
-    font_name: $("styleFont").value.trim() || "Arial",
-    font_size: Number($("styleSize").value) || 58,
+    export_track: $("exportTrack").value || "original",
+    font_name: $("styleFont").value.trim() || "Segoe UI",
+    font_size: Number($("styleSize").value) || 56,
     primary_color: $("stylePrimary").value,
     secondary_color: $("styleSecondary").value,
+    translation_color: $("styleTransColor").value || "#ffd866",
     outline_color: $("styleOutline").value,
     alignment: Number($("styleAlignment").value) || 2,
     karaoke: $("styleKaraoke").checked,
@@ -1766,11 +1883,15 @@ function renderSecretsUi(sec) {
   if (!sec) return;
   $("geminiMask").textContent = sec.gemini_configured ? `(saved: ${sec.gemini_masked})` : "(not set)";
   $("secGeminiModel").value = sec.gemini_model || "gemini-2.5-flash";
+  $("openrouterMask").textContent = sec.openrouter_configured ? `(saved: ${sec.openrouter_masked})` : "(not set)";
+  $("secOpenrouterModel").value = sec.openrouter_model || "google/gemini-2.0-flash-001";
   $("groqMask").textContent = sec.groq_configured ? `(saved: ${sec.groq_masked})` : "(not set)";
   $("secGroqModel").value = sec.groq_model || "whisper-large-v3-turbo";
   $("openaiMask").textContent = sec.openai_configured ? `(saved: ${sec.openai_masked})` : "(not set)";
   $("secOpenaiUrl").value = sec.openai_base_url || "https://api.openai.com/v1";
   $("secOpenaiModel").value = sec.openai_model || "gpt-4o-mini";
+  $("secOpencodeModel").value = sec.opencode_model || "";
+  if (sec.default_translate_provider) $("secDefaultTranslate").value = sec.default_translate_provider;
   $("secRemoteUrl").value = sec.remote_gpu_url || "";
   $("remoteMask").textContent = sec.remote_gpu_token_masked ? `(saved: ${sec.remote_gpu_token_masked})` : "(none)";
 }
@@ -1779,27 +1900,34 @@ async function refreshStorage() {
   const [st, status] = await Promise.all([api("/api/storage"), api("/api/status")]);
   renderStorageData(st.storage, st.cached_jobs, status.hardware.installed_backends);
   renderSecretsUi(st.secrets);
+  annotateBackendDropdown(status.hardware.installed_backends, st.secrets);
 }
 
 $("btnSaveSecrets").onclick = async () => {
   const payload = {
     gemini_api_key: $("secGeminiKey").value.trim() || "__KEEP__",
     gemini_model: $("secGeminiModel").value.trim(),
+    openrouter_api_key: $("secOpenrouterKey").value.trim() || "__KEEP__",
+    openrouter_model: $("secOpenrouterModel").value.trim(),
     groq_api_key: $("secGroqKey").value.trim() || "__KEEP__",
     groq_model: $("secGroqModel").value.trim(),
     openai_api_key: $("secOpenaiKey").value.trim() || "__KEEP__",
     openai_base_url: $("secOpenaiUrl").value.trim(),
     openai_model: $("secOpenaiModel").value.trim(),
+    opencode_model: $("secOpencodeModel").value.trim(),
+    default_translate_provider: $("secDefaultTranslate").value,
     remote_gpu_url: $("secRemoteUrl").value.trim(),
     remote_gpu_token: $("secRemoteToken").value.trim() || "__KEEP__",
   };
   try {
     const res = await api("/api/secrets", { method: "POST", body: JSON.stringify(payload) });
     $("secGeminiKey").value = "";
+    $("secOpenrouterKey").value = "";
     $("secGroqKey").value = "";
     $("secOpenaiKey").value = "";
     $("secRemoteToken").value = "";
     renderSecretsUi(res);
+    refreshStatus();
     toast("Saved portable settings to _runtime/secrets.json!");
   } catch (e) {
     toast(e.message);

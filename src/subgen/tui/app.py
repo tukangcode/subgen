@@ -19,6 +19,7 @@ from subgen.lyrics.online import (
 )
 from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline
 from subgen.post.qa import build_qa_report
+from subgen.translate.translator import translate_cues
 from subgen.utils.cache import (
     StageCache,
     clean_all_cache,
@@ -456,7 +457,7 @@ class SubgenTUI:
             print(_hr())
             print(
                 f"  {BOLD}e <n>{RESET} Edit  | {BOLD}t <n>{RESET} Timing | {BOLD}sp <n>{RESET} Split | {BOLD}mg <n>{RESET} Merge↓ | {BOLD}d <n>{RESET} Del\n"
-                f"  {BOLD}a{RESET} Add Cue | {BOLD}sh <sec>{RESET} Shift All | {BOLD}fr{RESET} Find/Replace | {BOLD}qa{RESET} QA | {BOLD}rf{RESET} Reinforce Online | {BOLD}u{RESET} Undo\n"
+                f"  {BOLD}a{RESET} Add Cue | {BOLD}sh <sec>{RESET} Shift | {BOLD}fr{RESET} Find/Rep | {BOLD}qa{RESET} QA | {BOLD}tr{RESET} Translate AI/Manual | {BOLD}rf{RESET} Reinforce | {BOLD}u{RESET} Undo\n"
                 f"  {BOLD}n/p{RESET} Next/Prev Page | {BOLD}s{RESET} Save to Cache | {BOLD}0{RESET} Back"
             )
             cmd = _ask("Editor command", "0").strip()
@@ -546,6 +547,8 @@ class SubgenTUI:
                 _pause()
             elif op == "rf":
                 self._tui_reinforce()
+            elif op == "tr":
+                self._tui_translate()
             elif op == "u":
                 if self.undo_stack:
                     self.cues = self.undo_stack.pop()
@@ -556,6 +559,43 @@ class SubgenTUI:
                 else:
                     print(f"{YELLOW}No active job_id yet — use Step 4 to export directly.{RESET}")
                 _pause()
+
+    def _tui_translate(self) -> None:
+        print(f"\n{BOLD}{CYAN}Multilingual Subtitle Translation{RESET}")
+        print("  1. AI Translate all cues (gemini / openrouter / openai / opencode)")
+        print("  2. Edit manual translation for a single cue #")
+        ch = _ask("Choose [1-2]", "1")
+        try:
+            if ch == "1":
+                prov = _ask("Provider (gemini / openrouter / openai / opencode)", "gemini").lower()
+                to_lang = _ask("Target language (en, id, ja, ru, es, zh, ...)", "en")
+                style = _ask("Style (song_lyrics / natural_subtitles / literal)", "song_lyrics")
+                rom = _ask("Also generate Romaji/Pinyin/Cyrillic reading? (y/N)", "n").lower().startswith("y")
+                model_ov = _ask("Optional model override (blank=default)", "")
+                res = translate_cues(
+                    self.cues,
+                    target_lang=to_lang,
+                    provider=prov,
+                    source_lang=self.language,
+                    style=style,
+                    include_romanization=rom,
+                    title=self.metadata.title,
+                    artist=self.metadata.artist,
+                    model_override=model_ov,
+                )
+                self._push_undo()
+                self.cues = res["cues"]
+                print(f"{GREEN}{res['message']}{RESET}")
+            elif ch == "2":
+                num = _ask("Cue number #")
+                if num.isdigit() and 1 <= int(num) <= len(self.cues):
+                    i = int(num) - 1
+                    print(f"  Original: {self.cues[i]['text']}")
+                    self._push_undo()
+                    self.cues[i]["translation"] = _ask("Translation", str(self.cues[i].get("translation", "")))
+        except Exception as exc:
+            print(f"{RED}Translation failed: {exc}{RESET}")
+        _pause()
 
     def _tui_reinforce(self) -> None:
         print(f"\n{BOLD}{CYAN}Local-First Online Reinforcement{RESET}")
@@ -619,7 +659,7 @@ class SubgenTUI:
             print(f"  {BOLD}3.{RESET} Author / Translator    : {m.author or '-'} / {m.translator or '-'}")
             print(f"  {BOLD}4.{RESET} Version / License      : {m.version} / {m.license or '-'}")
             print(f"  {BOLD}5.{RESET} Release Notes          : {m.comment or '-'}")
-            print(f"  {BOLD}6.{RESET} Export Formats         : {', '.join(formats)}")
+            print(f"  {BOLD}6.{RESET} Export Formats         : {', '.join(formats)} (track={m.export_track})")
             print(f"  {BOLD}7.{RESET} Output Dir & Stem      : {self.out_dir} / {stem}")
             print(f"  {BOLD}8.{RESET} Lossless Video Mux     : {mux_container} (none / mkv / mp4)")
             print(f"  {BOLD}{GREEN}x.{RESET} EXPORT RELEASE PACKAGE")
@@ -648,6 +688,7 @@ class SubgenTUI:
             elif ch == "6":
                 raw = _ask("Comma-separated formats (srt,vtt,ass,lrc,json)", ",".join(formats))
                 formats = [x.strip().lower() for x in raw.split(",") if x.strip()]
+                m.export_track = _ask("Track mode (original / translation / bilingual / trilingual)", m.export_track).lower()
             elif ch == "7":
                 self.out_dir = Path(_ask("Output directory", str(self.out_dir)).strip('"'))
                 stem = _ask("Filename stem", stem)

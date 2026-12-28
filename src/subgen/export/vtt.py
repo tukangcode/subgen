@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from subgen.export.metadata import ReleaseMetadata
+from subgen.export.metadata import ReleaseMetadata, format_cue_text_for_track
 from subgen.post.segment import Cue
 
 
@@ -15,6 +15,7 @@ def _fmt_vtt_time(seconds: float) -> str:
 
 
 def write_vtt(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None = None) -> Path:
+    track = metadata.export_track if metadata else "original"
     lines = ["WEBVTT", ""]
     if metadata:
         note_bits = []
@@ -23,6 +24,7 @@ def write_vtt(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None 
             ("Artist", metadata.artist),
             ("Album", metadata.album),
             ("Language", metadata.language if metadata.language != "und" else ""),
+            ("Track", metadata.export_track if metadata.export_track != "original" else ""),
             ("Author", metadata.author),
             ("Translator", metadata.translator),
             ("Version", metadata.version),
@@ -38,7 +40,7 @@ def write_vtt(cues: list[Cue], out_path: Path, metadata: ReleaseMetadata | None 
 
     for cue in cues:
         lines.append(f"{_fmt_vtt_time(cue.start)} --> {_fmt_vtt_time(cue.end)}")
-        lines.append(cue.text)
+        lines.append(format_cue_text_for_track(cue, track))
         lines.append("")
     out_path.write_text("\n".join(lines), encoding="utf-8")
     return out_path
