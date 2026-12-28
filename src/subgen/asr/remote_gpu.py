@@ -88,20 +88,32 @@ def transcribe_remote_gpu(
         auth_headers["Authorization"] = f"Bearer {tok}"
     post_headers = {**auth_headers, "Content-Type": content_type}
 
-    # 1. Preferred async submit (immune to Cloudflare 100s HTTP 524 timeout!)
-    submit_req = urllib.request.Request(f"{base}/jobs", data=body, headers=post_headers, method="POST")
+    # 1. Preferred async submit (immune to Cloudflare 100s HTTP 524 + retries fresh tunnel DNS)
     use_legacy = False
     job_id = ""
-    try:
-        with urllib.request.urlopen(submit_req, timeout=90) as resp:
-            submitted = json.loads(resp.read().decode("utf-8"))
-            job_id = str(submitted.get("job_id") or "")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            use_legacy = True
-        else:
+    for attempt in range(3):
+        submit_req = urllib.request.Request(f"{base}/jobs", data=body, headers=post_headers, method="POST")
+        try:
+            with urllib.request.urlopen(submit_req, timeout=90) as resp:
+                submitted = json.loads(resp.read().decode("utf-8"))
+                job_id = str(submitted.get("job_id") or "")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                use_legacy = True
+                break
             err_body = exc.read().decode("utf-8", errors="replace")[:400]
             raise RuntimeError(f"Remote GPU submit failed HTTP {exc.code}: {err_body}") from exc
+        except urllib.error.URLError as exc:
+            if attempt < 2:
+                if progress_cb:
+                    progress_cb(59, f"Tunnel DNS/connect retry ({attempt + 1}/3)...")
+                time.sleep(2.5)
+                continue
+            raise RuntimeError(
+                f"Cannot resolve/reach Remote GPU URL ({base}): {exc}. "
+                "Make sure Colab Cell 2 is still running and paste the latest trycloudflare.com URL in Tab 5."
+            ) from exc
 
     if not use_legacy and job_id:
         if progress_cb:

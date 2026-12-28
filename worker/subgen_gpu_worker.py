@@ -29,14 +29,15 @@ import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 
 
-def _preload_nvidia_cuda_libs() -> list[str]:
+def _preload_nvidia_cuda_libs() -> tuple[list[str], list[str]]:
     """Fix `libcublas.so.12 / libcudnn not found` on Google Colab / Kaggle / RunPod.
 
-    Pip-installed `torch` / `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` place `.so` files
-    inside `site-packages/nvidia/*/lib` which is outside default `LD_LIBRARY_PATH`.
-    Preloading them with RTLD_GLOBAL makes ctranslate2's dlopen() succeed reliably!
+    1. Discovers `site-packages/nvidia/*/lib`, `torch/lib`, and `/usr/local/cuda*/lib64`.
+    2. Registers them in `/etc/ld.so.conf.d/subgen-cuda.conf` + runs `ldconfig` (instant glibc cache fix!).
+    3. Preloads libcublas/libcudnn with RTLD_GLOBAL as an extra safeguard.
     """
     loaded: list[str] = []
+    failed: list[str] = []
     lib_dirs: list[str] = []
     roots = list(site.getsitepackages())
     try:
@@ -51,14 +52,25 @@ def _preload_nvidia_cuda_libs() -> list[str]:
             for d in glob.glob(os.path.join(root, pat)):
                 if os.path.isdir(d) and d not in lib_dirs:
                     lib_dirs.append(d)
+    for sys_cuda in ("/usr/local/cuda/lib64", "/usr/local/cuda-12/lib64", "/usr/local/cuda-12.4/lib64", "/usr/local/cuda-12.2/lib64"):
+        if os.path.isdir(sys_cuda) and sys_cuda not in lib_dirs:
+            lib_dirs.append(sys_cuda)
 
     if lib_dirs:
         cur_ld = os.environ.get("LD_LIBRARY_PATH", "")
         os.environ["LD_LIBRARY_PATH"] = ":".join(lib_dirs + ([cur_ld] if cur_ld else []))
+        # Register with Linux system linker cache (works immediately on Colab/Kaggle/RunPod as root!)
+        try:
+            conf_path = Path("/etc/ld.so.conf.d/subgen-cuda.conf")
+            if conf_path.parent.exists():
+                conf_path.write_text("\n".join(lib_dirs) + "\n", encoding="utf-8")
+                subprocess.run(["ldconfig"], check=False, capture_output=True)
+        except Exception:
+            pass
 
-    # Preload in dependency order so ctranslate2 finds libcublas.so.12 & libcudnn immediately
     for name_pat in (
         "libnvJitLink.so*",
+        "libcudart.so.12*",
         "libcublasLt.so.12*",
         "libcublas.so.12*",
         "libcudnn_ops.so.9*",
@@ -68,17 +80,20 @@ def _preload_nvidia_cuda_libs() -> list[str]:
     ):
         for d in lib_dirs:
             for so_path in sorted(glob.glob(os.path.join(d, name_pat))):
+                base = os.path.basename(so_path)
+                if base in loaded:
+                    continue
                 try:
                     ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
-                    loaded.append(os.path.basename(so_path))
-                except OSError:
-                    pass
-    return loaded
+                    loaded.append(base)
+                except OSError as exc:
+                    failed.append(f"{base}: {exc}")
+    return loaded, failed
 
 
-_PRELOADED_CUDA_LIBS = _preload_nvidia_cuda_libs()
+_PRELOADED_CUDA_LIBS, _FAILED_CUDA_LIBS = _preload_nvidia_cuda_libs()
 
-app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.3")
+app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.4")
 
 WORKER_TOKEN = os.environ.get("SUBGEN_WORKER_TOKEN", "").strip()
 DEFAULT_MODEL = os.environ.get("SUBGEN_GPU_MODEL", "large-v3-turbo")
@@ -201,26 +216,78 @@ def _separate_on_gpu(src_audio: Path, work_dir: Path, status_cb=None) -> Path:
     return _to_wav_16k(src_audio, work_dir / "raw_16k.wav")
 
 
-def _get_whisper(model_size: str):
+def _get_whisper(model_size: str, force_cpu: bool = False):
     _preload_nvidia_cuda_libs()
     from faster_whisper import WhisperModel
 
     gpu = _detect_gpu()
-    device = "cuda" if gpu["cuda"] else "cpu"
-    compute = "float16" if gpu["cuda"] else "int8"
+    device = "cpu" if force_cpu else ("cuda" if gpu["cuda"] else "cpu")
+    compute = "float16" if device == "cuda" else "int8"
     key = f"{model_size}:{device}:{compute}"
     if key not in _WHISPER_CACHE:
         try:
             _WHISPER_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute)
         except Exception as exc:
             if device == "cuda" and ("libcublas" in str(exc) or "libcudnn" in str(exc) or "CUDA" in str(exc)):
-                # Fallback gracefully if system lacks cuBLAS 12 instead of crashing the job
-                fallback_key = f"{model_size}:cpu:int8"
-                if fallback_key not in _WHISPER_CACHE:
-                    _WHISPER_CACHE[fallback_key] = WhisperModel(model_size, device="cpu", compute_type="int8")
-                return _WHISPER_CACHE[fallback_key]
+                return _get_whisper(model_size, force_cpu=True)
             raise
     return _WHISPER_CACHE[key]
+
+
+def _decode_with_model(
+    model,
+    audio_arr: np.ndarray,
+    lang: str | None,
+    task: str,
+    beam_size: int,
+    is_music: bool,
+    word_timestamps: bool,
+    initial_prompt: str,
+    upd_fn,
+) -> tuple[list[dict[str, Any]], Any]:
+    use_vad = not is_music
+    segs_iter, info = model.transcribe(
+        audio_arr,
+        language=lang,
+        task="translate" if task == "translate" else "transcribe",
+        beam_size=max(1, int(beam_size)),
+        temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+        repetition_penalty=1.12,
+        compression_ratio_threshold=2.2,
+        no_speech_threshold=0.95 if is_music else 0.6,
+        log_prob_threshold=-1.5 if is_music else -1.0,
+        initial_prompt=initial_prompt.strip() or None,
+        word_timestamps=word_timestamps,
+        vad_filter=use_vad,
+        condition_on_previous_text=False,
+    )
+    total_dur = max(1.0, float(info.duration or (len(audio_arr) / 16000.0)))
+    segments: list[dict[str, Any]] = []
+    for seg in segs_iter:
+        words = [
+            {
+                "word": w.word,
+                "start": round(float(w.start), 3),
+                "end": round(float(w.end), 3),
+                "prob": round(float(w.probability), 3),
+            }
+            for w in (seg.words or [])
+        ]
+        segments.append(
+            {
+                "id": int(seg.id),
+                "start": round(float(seg.start), 3),
+                "end": round(float(seg.end), 3),
+                "text": seg.text.strip(),
+                "avg_logprob": round(float(seg.avg_logprob), 3),
+                "no_speech_prob": round(float(seg.no_speech_prob), 3),
+                "compression_ratio": round(float(seg.compression_ratio), 3),
+                "words": words,
+            }
+        )
+        frac = min(1.0, float(seg.end) / total_dur)
+        upd_fn("transcribing", 62 + int(frac * 34), f"Decoding {seg.end:.0f}s / {total_dur:.0f}s ({len(segments)} segments)...")
+    return segments, info
 
 
 def _run_gpu_pipeline(
@@ -258,50 +325,21 @@ def _run_gpu_pipeline(
 
         lang = None if language in ("auto", "", None) else language
         is_music = mode == "music"
-        use_vad = not is_music
         _upd("transcribing", 62, f"Transcribing on GPU ({use_model}, lang={language}, beam={beam_size})...")
 
-        segs_iter, info = model.transcribe(
-            audio_arr,
-            language=lang,
-            task="translate" if task == "translate" else "transcribe",
-            beam_size=max(1, int(beam_size)),
-            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
-            repetition_penalty=1.12,
-            compression_ratio_threshold=2.2,
-            no_speech_threshold=0.95 if is_music else 0.6,
-            log_prob_threshold=-1.5 if is_music else -1.0,
-            initial_prompt=initial_prompt.strip() or None,
-            word_timestamps=word_timestamps,
-            vad_filter=use_vad,
-            condition_on_previous_text=False,
-        )
-        total_dur = max(1.0, float(info.duration or (len(audio_arr) / 16000.0)))
-        segments: list[dict[str, Any]] = []
-        for seg in segs_iter:
-            words = [
-                {
-                    "word": w.word,
-                    "start": round(float(w.start), 3),
-                    "end": round(float(w.end), 3),
-                    "prob": round(float(w.probability), 3),
-                }
-                for w in (seg.words or [])
-            ]
-            segments.append(
-                {
-                    "id": int(seg.id),
-                    "start": round(float(seg.start), 3),
-                    "end": round(float(seg.end), 3),
-                    "text": seg.text.strip(),
-                    "avg_logprob": round(float(seg.avg_logprob), 3),
-                    "no_speech_prob": round(float(seg.no_speech_prob), 3),
-                    "compression_ratio": round(float(seg.compression_ratio), 3),
-                    "words": words,
-                }
+        try:
+            segments, info = _decode_with_model(
+                model, audio_arr, lang, task, beam_size, is_music, word_timestamps, initial_prompt, _upd
             )
-            frac = min(1.0, float(seg.end) / total_dur)
-            _upd("transcribing", 62 + int(frac * 34), f"GPU decoding {seg.end:.0f}s / {total_dur:.0f}s ({len(segments)} segments)...")
+        except Exception as exc:
+            if "libcublas" in str(exc) or "libcudnn" in str(exc) or "CUDA" in str(exc):
+                _upd("transcribing", 58, f"CUDA lib missing ({exc}) — falling back to Colab CPU int8 seamlessly...")
+                cpu_model = _get_whisper(use_model, force_cpu=True)
+                segments, info = _decode_with_model(
+                    cpu_model, audio_arr, lang, task, beam_size, is_music, word_timestamps, initial_prompt, _upd
+                )
+            else:
+                raise
 
         return {
             "language": info.language,
@@ -317,9 +355,11 @@ def _run_gpu_pipeline(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "0.5.3",
+        "version": "0.5.4",
         "async_jobs": True,
         "cuda_libs_preloaded": len(_PRELOADED_CUDA_LIBS),
+        "cuda_libs_loaded": _PRELOADED_CUDA_LIBS,
+        "cuda_libs_failed": _FAILED_CUDA_LIBS[:5],
         "gpu": _detect_gpu(),
         "engines": {
             "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
