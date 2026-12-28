@@ -243,4 +243,80 @@ def test_filter_drops_low_conf_thank_you_and_cache_hash_changes():
     assert h1 != h2
 
 
+def test_portable_rel_paths_and_secrets(tmp_path: Path):
+    from subgen.utils.paths import from_portable_rel, mask_secrets, to_portable_rel
+
+    job_dir = tmp_path / "job_abc"
+    vocal = job_dir / "separated" / "vocals_bandpass.wav"
+    vocal.parent.mkdir(parents=True, exist_ok=True)
+    vocal.write_bytes(b"RIFF")
+
+    rel = to_portable_rel(vocal, job_dir)
+    assert rel == "separated/vocals_bandpass.wav"
+    assert from_portable_rel(rel, job_dir) == vocal.resolve()
+
+    # Legacy absolute path from a different drive letter (e.g. E:\ -> F:\) still recovers!
+    fake_old_drive = rf"Z:\old_mount\cache\job_abc\separated\vocals_bandpass.wav"
+    recovered = from_portable_rel(fake_old_drive, job_dir)
+    assert recovered == vocal
+
+    masked = mask_secrets({"gemini_api_key": "AIzaSy1234567890ABCD", "remote_gpu_url": "https://demo.trycloudflare.com"})
+    assert masked["gemini_configured"] is True
+    assert masked["gemini_masked"] == "AIza...ABCD"
+    assert masked["remote_gpu_configured"] is True
+
+
+def test_vocal_chunking_and_active_gap_detection(tmp_path: Path):
+    import math
+    import struct
+    import wave
+
+    from subgen.asr.reinforce import find_repair_windows
+    from subgen.media.chunking import detect_active_audio_gaps, detect_vocal_chunks
+
+    # Synthesize a 60s 16kHz WAV with strong audio energy except a quiet valley around 35s
+    sr = 16000
+    total_s = 60
+    wav_p = tmp_path / "song.wav"
+    with wave.open(str(wav_p), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        for sec in range(total_s):
+            amp = 200 if sec == 35 else 14000
+            chunk = bytearray()
+            for n in range(sr):
+                val = int(amp * math.sin(2.0 * math.pi * 440.0 * n / sr))
+                chunk += struct.pack("<h", val)
+            wf.writeframes(bytes(chunk))
+
+    chunks = detect_vocal_chunks(wav_p, target_chunk_s=35.0, max_chunk_s=48.0)
+    assert len(chunks) == 2
+    assert 33.0 <= chunks[0][1] <= 37.5
+
+    # Local ASR produced cues only at 0-5s and 50-58s -> 5-50s is a huge skipped active gap!
+    cues = [
+        {"index": 1, "start": 0.5, "end": 5.0, "text": "Intro verse", "words": []},
+        {"index": 2, "start": 50.0, "end": 58.0, "text": "Outro verse", "words": []},
+    ]
+    gaps = detect_active_audio_gaps(wav_p, cues, min_gap_s=8.0)
+    assert len(gaps) == 1
+    assert gaps[0]["start"] == 5.0 and gaps[0]["end"] == 50.0
+
+    wins = find_repair_windows(wav_p, cues)
+    assert len(wins) == 1
+    assert "skipped_gap" in wins[0]["reason"]
+
+
+def test_worker_files_valid():
+    from subgen.utils.paths import PROJECT_ROOT
+
+    nb = json.loads((PROJECT_ROOT / "worker" / "Subgen_GPU_Worker.ipynb").read_text(encoding="utf-8"))
+    assert len(nb["cells"]) >= 2
+    sh_raw = (PROJECT_ROOT / "worker" / "start_runpod.sh").read_bytes()
+    assert sh_raw.startswith(b"#!/usr/bin/env bash\n")
+    assert b"\r\n" not in sh_raw
+
+
+
 

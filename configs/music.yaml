@@ -11,9 +11,11 @@ word_timestamps: true
 
 # Vocal separation is critical for music to cut drums/bass/orchestra
 separate_vocals: true
-separator: demucs       # falls back to ffmpeg_bandpass if demucs is not installed
+separator: mdx_onnx     # mdx_onnx (lightweight CPU ONNX) -> falls back to ffmpeg_bandpass
+mdx_model: UVR-MDX-NET-Inst_HQ_3.onnx
 demucs_model: htdemucs
 demucs_shifts: 0        # 0 = fastest on CPU; 1-2 = higher quality
+vocal_chunking: true    # splits long songs on RMS valleys so 60s verses are never skipped
 
 # VAD is OFF by default for music (Silero VAD often rejects singing over loud instruments)
 use_vad: false

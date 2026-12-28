@@ -39,17 +39,19 @@ class SubgenConfig:
     model_size: str = "base"
     compute_type: str = "int8"
     language: str = "auto"
-    asr_backend: str = "auto"  # auto | faster_whisper | whisper_cpp
+    asr_backend: str = "auto"  # auto | faster_whisper | whisper_cpp | groq | gemini | remote_gpu
     speed_profile: str = "fast"  # ultra_fast | fast | accurate
     beam_size: int = 1
     best_of: int = 1
     word_timestamps: bool = True
     temperature: float = 0.0
     cpu_threads: int = 0  # 0 = auto detect CPU cores
+    vocal_chunking: bool = False  # split long music on RMS valleys so verses aren't skipped
     initial_prompt: str | None = None
 
     separate_vocals: bool = False
-    separator: str = "none"  # none | ffmpeg_bandpass | demucs
+    separator: str = "none"  # none | ffmpeg_bandpass | mdx_onnx | demucs
+    mdx_model: str = "UVR-MDX-NET-Inst_HQ_3.onnx"
     demucs_model: str = "htdemucs"
     demucs_shifts: int = 0
 

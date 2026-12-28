@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "subgen"
 DIST = ROOT / "dist"
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 
 COMMON_FILES = [
     "pyproject.toml",
@@ -128,7 +128,7 @@ def build_sdist() -> Path:
             p = ROOT / rel
             if p.exists():
                 files.append(p)
-        for folder in ("src", "configs", "scripts", "tests"):
+        for folder in ("src", "configs", "scripts", "worker", "tests"):
             d = ROOT / folder
             if d.exists():
                 files.extend(_iter_tree(d))
@@ -154,7 +154,7 @@ def build_windows_portable_zip() -> Path:
             p = ROOT / rel
             if p.exists():
                 files.append(p)
-        for folder in ("src", "configs", "scripts"):
+        for folder in ("src", "configs", "scripts", "worker"):
             d = ROOT / folder
             if d.exists():
                 files.extend(_iter_tree(d))
@@ -173,7 +173,7 @@ def build_termux_portable_tarball() -> Path:
             p = ROOT / rel
             if p.exists():
                 files.append(p)
-        for folder in ("src", "configs", "scripts"):
+        for folder in ("src", "configs", "scripts", "worker"):
             d = ROOT / folder
             if d.exists():
                 files.extend(_iter_tree(d))

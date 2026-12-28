@@ -5,12 +5,14 @@ import json
 import sys
 from pathlib import Path
 
+from subgen.asr.reinforce import find_repair_windows, reinforce_audio_windows, reinforce_text_polish
+from subgen.asr.remote_gpu import check_remote_gpu
 from subgen.config import SubgenConfig
 from subgen.lyrics.online import search_lrclib
 from subgen.pipeline import run_pipeline, run_post_and_export
 from subgen.utils.cache import StageCache, clean_all_cache, clean_job_cache, clean_models_and_pip, list_cached_jobs
 from subgen.utils.hardware import detect_hardware
-from subgen.utils.paths import CACHE_DIR, configure_portable_env
+from subgen.utils.paths import CACHE_DIR, configure_portable_env, from_portable_rel
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
@@ -40,6 +42,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "beam_size": args.beam_size,
         "word_timestamps": False if args.no_word_timestamps else None,
         "use_vad": False if args.no_vad else None,
+        "vocal_chunking": True if args.chunked else None,
         "asr_backend": args.backend,
         "compute_type": args.compute_type,
         "formats": [x.strip() for x in args.formats.split(",") if x.strip()] if args.formats else None,
@@ -109,6 +112,46 @@ def _cmd_lyrics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_remote_test(args: argparse.Namespace) -> int:
+    info = check_remote_gpu(url=args.url or None, token=args.token or None)
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_reinforce(args: argparse.Namespace) -> int:
+    cache = StageCache(Path(args.cache_dir), args.job_id)
+    if not cache.exists("edited_cues.json"):
+        print(f"No edited_cues.json found for job_id={args.job_id}", file=sys.stderr)
+        return 1
+    cues = cache.read_json("edited_cues.json")
+    qa = cache.read_json("qa_report.json") if cache.exists("qa_report.json") else None
+    ref_text = Path(args.lyrics).read_text(encoding="utf-8") if args.lyrics and Path(args.lyrics).exists() else ""
+
+    audio_wav = cache.path("audio_16k.wav")
+    if cache.exists("sep_meta.json"):
+        meta = cache.read_json("sep_meta.json")
+        vp = from_portable_rel(str(meta.get("vocals_path", "")), cache.dir)
+        if vp.exists():
+            audio_wav = vp
+
+    if args.inspect:
+        wins = find_repair_windows(audio_wav, cues, qa=qa)
+        print(json.dumps({"windows": wins, "count": len(wins)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.type == "text":
+        res = reinforce_text_polish(cues, provider=args.provider, reference_lyrics=ref_text, language=args.lang)
+    else:
+        res = reinforce_audio_windows(
+            audio_wav, cues, provider=args.provider, mode=args.mode, language=args.lang, qa=qa, reference_lyrics=ref_text
+        )
+    cache.write_json("edited_cues.json", res["cues"])
+    summary = {k: v for k, v in res.items() if k != "cues"}
+    summary["cues_count"] = len(res["cues"])
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="subgen", description="Portable stage-cached video & music subtitle studio")
     sub = p.add_subparsers(dest="command", required=True)
@@ -133,11 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--beam-size", type=int, default=None, help="Decoder beam size (1=greedy fastest, 5=accurate)")
     run.add_argument("--no-word-timestamps", action="store_true", help="Skip word DTW alignment for ~2x faster CPU speed")
     run.add_argument("--no-vad", action="store_true", help="Disable Silero VAD filter (recommended for loud music/singing)")
-    run.add_argument("--backend", choices=["auto", "faster_whisper", "whisper_cpp"], default=None)
+    run.add_argument("--chunked", action="store_true", help="Split long songs on RMS valleys so verses are never skipped")
+    run.add_argument("--backend", choices=["auto", "faster_whisper", "whisper_cpp", "gemini", "groq", "remote_gpu"], default=None)
     run.add_argument("--compute-type", choices=["int8", "float16", "float32"], default=None)
     run.add_argument("--lang", default=None, help="Language code (auto, en, ru, ja, id, zh, ...)")
     run.add_argument("--formats", default=None, help="Comma-separated formats: srt,vtt,ass,lrc,json")
-    run.add_argument("--separator", choices=["none", "ffmpeg_bandpass", "demucs"], default=None)
+    run.add_argument("--separator", choices=["none", "ffmpeg_bandpass", "mdx_onnx", "demucs"], default=None)
     run.add_argument("--prompt", default=None, help="Optional Whisper initial prompt / glossary / lyrics hint")
     run.add_argument("--lyrics", default=None, help="Optional known lyrics .txt for forced alignment")
     run.add_argument("--out", default=None, help="Output directory (defaults to input folder)")
@@ -172,6 +216,22 @@ def build_parser() -> argparse.ArgumentParser:
     lyr.add_argument("--track", default="")
     lyr.add_argument("--artist", default="")
     lyr.set_defaults(func=_cmd_lyrics)
+
+    rt = sub.add_parser("remote-test", help="Ping configured Remote GPU Worker (Colab / Kaggle / RunPod)")
+    rt.add_argument("--url", default="")
+    rt.add_argument("--token", default="")
+    rt.set_defaults(func=_cmd_remote_test)
+
+    rf = sub.add_parser("reinforce", help="Reinforce a local cached job online (gap/weak audio repair or text polish)")
+    rf.add_argument("job_id")
+    rf.add_argument("--type", choices=["audio", "text"], default="audio")
+    rf.add_argument("--provider", choices=["gemini", "groq", "remote_gpu", "openai"], default="gemini")
+    rf.add_argument("--mode", choices=["fast", "speech", "music"], default="music")
+    rf.add_argument("--lang", default="auto")
+    rf.add_argument("--lyrics", default="")
+    rf.add_argument("--inspect", action="store_true", help="Only list detected gaps & low-confidence windows")
+    rf.add_argument("--cache-dir", default=str(CACHE_DIR))
+    rf.set_defaults(func=_cmd_reinforce)
 
     return p
 

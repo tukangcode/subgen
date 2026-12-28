@@ -23,6 +23,7 @@ from subgen.post.filter import filter_segments
 from subgen.post.qa import build_qa_report
 from subgen.post.segment import Cue, build_cues
 from subgen.utils.cache import StageCache, file_fingerprint
+from subgen.utils.paths import from_portable_rel, to_portable_rel
 
 ProgressCallback = Callable[[str, int, str], None]
 
@@ -138,17 +139,20 @@ def run_pipeline(
     if force or not cache.exists("audio_16k.wav"):
         extract_wav(input_path, raw_wav, sample_rate=16000, channels=1)
 
-    # Stage 2: Optional vocal separation (config-aware cache)
+    # Stage 2: Optional vocal separation (config-aware & drive-letter-portable cache!)
     asr_wav = raw_wav
+    # Skip local vocal separation if sending directly to Remote GPU (the remote GPU runs BS-RoFormer/Demucs!)
+    run_local_sep = cfg.separate_vocals and cfg.separator != "none" and cfg.asr_backend != "remote_gpu"
     sep_key = _config_hash(
         {
-            "separate_vocals": cfg.separate_vocals,
-            "separator": cfg.separator,
+            "separate_vocals": run_local_sep,
+            "separator": cfg.separator if run_local_sep else "none",
+            "mdx_model": cfg.mdx_model,
             "demucs_model": cfg.demucs_model,
             "demucs_shifts": cfg.demucs_shifts,
         }
     )
-    if cfg.separate_vocals and cfg.separator != "none":
+    if run_local_sep:
         _report("separate", 28, f"Isolating vocals ({cfg.separator})...")
         sep_dir = cache.path("separated")
         sep_meta_name = "sep_meta.json"
@@ -156,7 +160,7 @@ def run_pipeline(
         if not force and cache.exists(sep_meta_name):
             try:
                 sep_meta = cache.read_json(sep_meta_name)
-                cand = Path(str(sep_meta.get("vocals_path", "")))
+                cand = from_portable_rel(str(sep_meta.get("vocals_path", "")), cache.dir)
                 if sep_meta.get("sep_key") == sep_key and cand.exists():
                     asr_wav = cand
                     reused_sep = True
@@ -168,10 +172,12 @@ def run_pipeline(
                 sep_dir,
                 separator=cfg.separator,
                 demucs_model=cfg.demucs_model,
+                mdx_model=cfg.mdx_model,
                 shifts=cfg.demucs_shifts,
             )
-            cache.write_json(sep_meta_name, {"sep_key": sep_key, "vocals_path": str(asr_wav)})
-            cache.path("vocals_path.txt").write_text(str(asr_wav), encoding="utf-8")
+            rel_vocals = to_portable_rel(asr_wav, cache.dir)
+            cache.write_json(sep_meta_name, {"sep_key": sep_key, "vocals_path": rel_vocals})
+            cache.path("vocals_path.txt").write_text(rel_vocals, encoding="utf-8")
 
     # Stage 3: Optional VAD metadata
     if cfg.use_vad and (force or not cache.exists("vad_segments.json")):
@@ -195,6 +201,7 @@ def run_pipeline(
             "beam_size": cfg.beam_size,
             "best_of": cfg.best_of,
             "word_timestamps": cfg.word_timestamps,
+            "vocal_chunking": cfg.vocal_chunking,
             "use_vad": cfg.use_vad,
             "vad_threshold": cfg.vad_threshold,
             "sep_key": sep_key,
