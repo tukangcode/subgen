@@ -1,14 +1,46 @@
+const DEFAULT_EDITOR_SETTINGS = {
+  seekNormal: 1.0,
+  seekFine: 0.25,
+  seekJump: 5.0,
+  nudgeStep: 0.1,
+  defaultDur: 2.8,
+  stampGap: 0.05,
+  overlaySize: 18,
+  defaultZoom: 45,
+  showWaveform: true,
+  autoFollow: true,
+  autoClosePrev: true,
+  pauseOnQuickType: false,
+};
+
+function loadEditorSettings() {
+  try {
+    const raw = localStorage.getItem("subgen_editor_settings");
+    if (raw) return { ...DEFAULT_EDITOR_SETTINGS, ...JSON.parse(raw) };
+  } catch (_) {}
+  return { ...DEFAULT_EDITOR_SETTINGS };
+}
+
 const state = {
   jobId: "",
   sourcePath: "",
   mode: "speech",
   cues: [],
+  selectedCueIdx: -1,
   undoStack: [],
   qa: null,
   selectedLyric: null,
   pollTimer: null,
   installTimer: null,
+  waveform: { duration_s: 0, peaks: [] },
+  timelineZoom: 45,
+  loopCue: false,
+  tapQueue: [],
+  tapIdx: 0,
+  drag: null,
+  settings: loadEditorSettings(),
 };
+state.timelineZoom = state.settings.defaultZoom || 45;
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,18 +61,27 @@ async function api(url, opts = {}) {
   return data;
 }
 
+function isEditorActive() {
+  const p = $("tab-editor");
+  return p && p.classList.contains("active");
+}
+
 function switchTab(name) {
   document.querySelectorAll(".step").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
   if (name === "storage") refreshStorage();
-  if (name === "editor") renderCueTable();
+  if (name === "editor") {
+    renderCueTable();
+    loadWaveform();
+    drawTimeline();
+  }
 }
 
 document.querySelectorAll(".step").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
 function pushUndo() {
   state.undoStack.push(JSON.stringify(state.cues));
-  if (state.undoStack.length > 30) state.undoStack.shift();
+  if (state.undoStack.length > 40) state.undoStack.shift();
 }
 
 function setSourceMedia(filePath) {
@@ -59,6 +100,8 @@ function setSourceMedia(filePath) {
   const jobParam = state.jobId ? `&job_id=${encodeURIComponent(state.jobId)}` : "";
   player.src = `/api/media?path=${encodeURIComponent(filePath)}${jobParam}`;
   player.load();
+  state.waveform = { duration_s: 0, peaks: [] };
+  if (isEditorActive()) loadWaveform();
 }
 
 // Preset auto-fill
@@ -200,6 +243,7 @@ async function loadCachedJob(jobId) {
     const data = await api(`/api/job/load?job_id=${encodeURIComponent(jobId)}`);
     state.jobId = jobId;
     state.cues = data.cues || [];
+    state.selectedCueIdx = state.cues.length ? 0 : -1;
     state.qa = data.qa || null;
     if (data.media_info && data.media_info.path) {
       setSourceMedia(data.media_info.path);
@@ -405,8 +449,24 @@ $("btnSendToPrompt").onclick = () => {
   toast("Sent lyrics excerpt to Whisper Initial Prompt!");
 };
 
-// TAB 3: MANUAL EDITOR & PLAYER
+$("btnSendToTapSync").onclick = () => {
+  const ref = $("referenceLyrics").value.trim();
+  if (!ref) return toast("Paste or select lyrics first.");
+  $("tapLyricsInput").value = ref;
+  loadTapQueueFromText(ref);
+  $("tapSyncDrawer").open = true;
+  switchTab("editor");
+  toast(`Loaded ${state.tapQueue.length} lines into Tap-to-Sync! Press Space to play & tap T.`);
+};
+
+// ============================================================================
+// TAB 3: STUDIO EDITOR, WAVEFORM TIMELINE, SHORTCUTS, TAP-TO-SYNC & SETTINGS
+// ============================================================================
 const player = $("mediaPlayer");
+const tlCanvas = $("timelineCanvas");
+const tlViewport = $("timelineViewport");
+const tlCtx = tlCanvas.getContext("2d");
+
 $("playbackRate").onchange = () => { player.playbackRate = Number($("playbackRate").value); };
 
 player.addEventListener("error", () => {
@@ -419,8 +479,56 @@ player.addEventListener("error", () => {
   }
 });
 
-player.addEventListener("timeupdate", () => {
-  const t = player.currentTime || 0;
+function togglePlayPause() {
+  if (player.paused) {
+    player.play().catch(() => {});
+  } else {
+    player.pause();
+  }
+}
+
+function seekBy(deltaSec) {
+  const dur = getTrackDuration();
+  const next = Math.max(0, Math.min(dur || 99999, (player.currentTime || 0) + deltaSec));
+  player.currentTime = next;
+  updatePlaybackUi(next);
+  drawTimeline();
+}
+
+function getTrackDuration() {
+  if (Number.isFinite(player.duration) && player.duration > 0) return player.duration;
+  if (state.waveform.duration_s > 0) return state.waveform.duration_s;
+  if (state.cues.length) return Math.max(30, state.cues[state.cues.length - 1].end + 5);
+  return 60;
+}
+
+$("btnPlayPause").onclick = togglePlayPause;
+player.addEventListener("play", () => { $("btnPlayPause").textContent = "⏸ Pause"; });
+player.addEventListener("pause", () => { $("btnPlayPause").textContent = "▶ Play"; });
+player.addEventListener("loadedmetadata", () => { drawTimeline(); });
+
+document.querySelectorAll("[data-seek]").forEach((b) => {
+  b.onclick = () => seekBy(Number(b.dataset.seek));
+});
+
+$("btnLoopCue").onclick = () => {
+  state.loopCue = !state.loopCue;
+  $("btnLoopCue").classList.toggle("active-loop", state.loopCue);
+  toast(state.loopCue ? "Loop Selected Cue: ON (press L to toggle)" : "Loop Selected Cue: OFF");
+  if (state.loopCue && state.selectedCueIdx >= 0 && state.cues[state.selectedCueIdx]) {
+    player.currentTime = state.cues[state.selectedCueIdx].start;
+    player.play().catch(() => {});
+  }
+};
+
+function formatReadout(sec) {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  const ms = Math.floor((sec - Math.floor(sec)) * 1000);
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+}
+
+function updatePlaybackUi(t) {
   $("playheadReadout").textContent = formatReadout(t);
   let activeIdx = -1;
   for (let i = 0; i < state.cues.length; i++) {
@@ -433,14 +541,739 @@ player.addEventListener("timeupdate", () => {
   document.querySelectorAll("#cueBody tr").forEach((tr, idx) => {
     tr.classList.toggle("active-cue", idx === activeIdx);
   });
+
+  // Loop selected cue cleanly if enabled
+  if (state.loopCue && !player.paused && state.selectedCueIdx >= 0 && state.cues[state.selectedCueIdx]) {
+    const sel = state.cues[state.selectedCueIdx];
+    if (t >= sel.end || t < sel.start - 0.15) {
+      player.currentTime = sel.start;
+    }
+  }
+}
+
+player.addEventListener("timeupdate", () => updatePlaybackUi(player.currentTime || 0));
+
+// Smooth 60 FPS timeline needle animation while playing
+function animationLoop() {
+  if (isEditorActive() && !player.paused) {
+    const t = player.currentTime || 0;
+    updatePlaybackUi(t);
+    drawTimeline();
+    if ($("chkAutoFollow").checked) {
+      const px = t * state.timelineZoom;
+      const vw = tlViewport.clientWidth;
+      if (px < tlViewport.scrollLeft + 40 || px > tlViewport.scrollLeft + vw - 80) {
+        tlViewport.scrollLeft = Math.max(0, px - vw * 0.3);
+      }
+    }
+  }
+  requestAnimationFrame(animationLoop);
+}
+requestAnimationFrame(animationLoop);
+
+// --- WAVEFORM LOADER & CANVAS TIMELINE ---
+async function loadWaveform() {
+  if (!state.jobId && !state.sourcePath) return;
+  if (state.waveform.peaks && state.waveform.peaks.length > 0) {
+    drawTimeline();
+    return;
+  }
+  try {
+    const params = new URLSearchParams();
+    if (state.jobId) params.set("job_id", state.jobId);
+    if (state.sourcePath) params.set("path", state.sourcePath);
+    params.set("bins", "1400");
+    const data = await api(`/api/waveform?${params.toString()}`);
+    state.waveform = data;
+    drawTimeline();
+  } catch (_) {
+    drawTimeline();
+  }
+}
+
+function drawTimeline() {
+  if (!tlCanvas || !tlViewport) return;
+  const dur = getTrackDuration();
+  const pxPerSec = state.timelineZoom;
+  const minWidth = Math.max(tlViewport.clientWidth - 2, 600);
+  const width = Math.max(minWidth, Math.ceil(dur * pxPerSec) + 80);
+  const height = 164;
+  if (tlCanvas.width !== width) tlCanvas.width = width;
+  if (tlCanvas.height !== height) tlCanvas.height = height;
+
+  const ctx = tlCtx;
+  ctx.clearRect(0, 0, width, height);
+
+  // Background
+  ctx.fillStyle = "#0b0e14";
+  ctx.fillRect(0, 0, width, height);
+
+  // Ruler background
+  ctx.fillStyle = "#141824";
+  ctx.fillRect(0, 0, width, 26);
+  ctx.strokeStyle = "#293145";
+  ctx.beginPath();
+  ctx.moveTo(0, 26);
+  ctx.lineTo(width, 26);
+  ctx.stroke();
+
+  // Smart ruler ticks
+  const majorStep = pxPerSec >= 90 ? 1 : pxPerSec >= 45 ? 2 : pxPerSec >= 20 ? 5 : pxPerSec >= 10 ? 10 : 30;
+  ctx.font = "11px Consolas, monospace";
+  ctx.fillStyle = "#8a97b2";
+  ctx.strokeStyle = "#22293b";
+  for (let s = 0; s <= dur + majorStep; s += majorStep) {
+    const x = Math.round(s * pxPerSec) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(x, 18);
+    ctx.lineTo(x, height);
+    ctx.stroke();
+    const mm = Math.floor(s / 60);
+    const ss = Math.floor(s % 60);
+    ctx.fillText(`${mm}:${String(ss).padStart(2, "0")}`, x + 3, 15);
+  }
+
+  // Waveform bars behind cues
+  const peaks = state.waveform.peaks || [];
+  if (state.settings.showWaveform && peaks.length > 0 && state.waveform.duration_s > 0) {
+    const waveMidY = 92;
+    const waveMaxH = 54;
+    const totalWavePx = state.waveform.duration_s * pxPerSec;
+    const binW = totalWavePx / peaks.length;
+    ctx.fillStyle = "rgba(56, 189, 248, 0.28)";
+    for (let i = 0; i < peaks.length; i++) {
+      const h = Math.max(2, peaks[i] * waveMaxH * 2);
+      const x = i * binW;
+      ctx.fillRect(x, waveMidY - h / 2, Math.max(1, binW - 0.3), h);
+    }
+  }
+
+  // QA warning set
+  const warnSet = new Set();
+  if (state.qa && state.qa.warnings) {
+    state.qa.warnings.forEach((w) => warnSet.add(w.cue));
+  }
+
+  // Cue blocks
+  const tNow = player.currentTime || 0;
+  const blockY = 54;
+  const blockH = 78;
+  state.cues.forEach((c, idx) => {
+    const x1 = c.start * pxPerSec;
+    const x2 = Math.max(x1 + 8, c.end * pxPerSec);
+    const w = x2 - x1;
+    const isSel = idx === state.selectedCueIdx;
+    const isActive = tNow >= c.start && tNow <= c.end;
+    const hasWarn = warnSet.has(idx + 1);
+
+    ctx.fillStyle = isSel
+      ? "rgba(91, 140, 255, 0.45)"
+      : isActive
+      ? "rgba(52, 211, 153, 0.35)"
+      : hasWarn
+      ? "rgba(251, 191, 36, 0.25)"
+      : "rgba(91, 140, 255, 0.22)";
+    ctx.fillRect(x1, blockY, w, blockH);
+
+    ctx.strokeStyle = isSel ? "#ffffff" : isActive ? "#34d399" : hasWarn ? "#fbbf24" : "#5b8cff";
+    ctx.lineWidth = isSel ? 2 : 1;
+    ctx.strokeRect(x1 + 0.5, blockY + 0.5, w - 1, blockH - 1);
+
+    // Resize edge grips
+    ctx.fillStyle = isSel ? "#ffffff" : "rgba(147, 197, 253, 0.65)";
+    ctx.fillRect(x1, blockY, 4, blockH);
+    ctx.fillRect(x2 - 4, blockY, 4, blockH);
+
+    // Clip text inside cue block
+    if (w > 22) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x1 + 6, blockY + 4, w - 12, blockH - 8);
+      ctx.clip();
+      ctx.fillStyle = "#93c5fd";
+      ctx.font = "bold 11px Segoe UI, sans-serif";
+      ctx.fillText(`#${idx + 1}`, x1 + 7, blockY + 17);
+      ctx.fillStyle = "#f1f5f9";
+      ctx.font = "12px Segoe UI, sans-serif";
+      const lines = String(c.text || "").split("\n");
+      ctx.fillText(lines[0] || "", x1 + 7, blockY + 36);
+      if (lines[1]) ctx.fillText(lines[1], x1 + 7, blockY + 54);
+      ctx.restore();
+    }
+  });
+
+  // Playhead needle
+  const pxNow = tNow * pxPerSec;
+  ctx.strokeStyle = "#f87171";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(pxNow, 0);
+  ctx.lineTo(pxNow, height);
+  ctx.stroke();
+  ctx.fillStyle = "#f87171";
+  ctx.beginPath();
+  ctx.moveTo(pxNow - 6, 0);
+  ctx.lineTo(pxNow + 6, 0);
+  ctx.lineTo(pxNow, 10);
+  ctx.closePath();
+  ctx.fill();
+
+  $("zoomReadout").textContent = `${Math.round(pxPerSec)} px/s`;
+}
+
+function hitTestTimeline(x, y) {
+  if (y < 52 || y > 134) return null;
+  const pxPerSec = state.timelineZoom;
+  for (let i = state.cues.length - 1; i >= 0; i--) {
+    const c = state.cues[i];
+    const x1 = c.start * pxPerSec;
+    const x2 = Math.max(x1 + 8, c.end * pxPerSec);
+    if (x >= x1 - 4 && x <= x2 + 4) {
+      if (Math.abs(x - x1) <= 7) return { idx: i, mode: "resize-start" };
+      if (Math.abs(x - x2) <= 7) return { idx: i, mode: "resize-end" };
+      return { idx: i, mode: "move" };
+    }
+  }
+  return null;
+}
+
+tlCanvas.addEventListener("mousedown", (e) => {
+  const rect = tlCanvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  const hit = hitTestTimeline(x, y);
+  if (hit) {
+    const c = state.cues[hit.idx];
+    selectCue(hit.idx, false);
+    pushUndo();
+    state.drag = {
+      idx: hit.idx,
+      mode: hit.mode,
+      startX: x,
+      origStart: c.start,
+      origEnd: c.end,
+      moved: false,
+    };
+  } else {
+    const t = Math.max(0, x / state.timelineZoom);
+    player.currentTime = t;
+    updatePlaybackUi(t);
+    drawTimeline();
+    state.drag = { mode: "scrub" };
+  }
 });
 
-function formatReadout(sec) {
-  const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
-  const ms = Math.floor((sec - Math.floor(sec)) * 1000);
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+window.addEventListener("mousemove", (e) => {
+  if (!state.drag) {
+    if (isEditorActive()) {
+      const rect = tlCanvas.getBoundingClientRect();
+      if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        const hit = hitTestTimeline(e.clientX - rect.left, e.clientY - rect.top);
+        tlCanvas.style.cursor = !hit ? "pointer" : hit.mode === "move" ? "grab" : "ew-resize";
+      }
+    }
+    return;
+  }
+  const rect = tlCanvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  if (state.drag.mode === "scrub") {
+    const t = Math.max(0, x / state.timelineZoom);
+    player.currentTime = t;
+    updatePlaybackUi(t);
+    drawTimeline();
+    return;
+  }
+  const dt = (x - state.drag.startX) / state.timelineZoom;
+  if (Math.abs(dt) > 0.01) state.drag.moved = true;
+  const c = state.cues[state.drag.idx];
+  if (!c) return;
+  if (state.drag.mode === "move") {
+    const dur = state.drag.origEnd - state.drag.origStart;
+    c.start = Number(Math.max(0, state.drag.origStart + dt).toFixed(3));
+    c.end = Number((c.start + dur).toFixed(3));
+  } else if (state.drag.mode === "resize-start") {
+    c.start = Number(Math.max(0, Math.min(c.end - 0.15, state.drag.origStart + dt)).toFixed(3));
+  } else if (state.drag.mode === "resize-end") {
+    c.end = Number(Math.max(c.start + 0.15, state.drag.origEnd + dt).toFixed(3));
+  }
+  syncInspectorFromSelection();
+  drawTimeline();
+});
+
+window.addEventListener("mouseup", () => {
+  if (!state.drag) return;
+  const d = state.drag;
+  state.drag = null;
+  if (d.mode !== "scrub") {
+    if (!d.moved) {
+      state.undoStack.pop(); // no actual drag change
+      const c = state.cues[d.idx];
+      if (c) {
+        player.currentTime = c.start;
+        updatePlaybackUi(c.start);
+      }
+    } else {
+      state.cues.sort((a, b) => a.start - b.start);
+    }
+    renderCueTable();
+    drawTimeline();
+  }
+});
+
+// Zoom controls & Ctrl+Wheel zoom
+function setTimelineZoom(newZoom) {
+  state.timelineZoom = Math.max(8, Math.min(240, newZoom));
+  drawTimeline();
 }
+$("btnZoomIn").onclick = () => setTimelineZoom(state.timelineZoom * 1.35);
+$("btnZoomOut").onclick = () => setTimelineZoom(state.timelineZoom / 1.35);
+$("btnZoomFit").onclick = () => {
+  const dur = Math.max(10, getTrackDuration());
+  setTimelineZoom(Math.max(8, (tlViewport.clientWidth - 40) / dur));
+};
+tlViewport.addEventListener("wheel", (e) => {
+  if (e.ctrlKey) {
+    e.preventDefault();
+    setTimelineZoom(e.deltaY < 0 ? state.timelineZoom * 1.2 : state.timelineZoom / 1.2);
+  }
+}, { passive: false });
+
+// --- SELECTED CUE INSPECTOR ---
+function selectCue(idx, seekPlayer = false) {
+  if (idx < 0 || idx >= state.cues.length) {
+    state.selectedCueIdx = -1;
+  } else {
+    state.selectedCueIdx = idx;
+    if (seekPlayer) {
+      player.currentTime = state.cues[idx].start;
+      updatePlaybackUi(state.cues[idx].start);
+    }
+  }
+  syncInspectorFromSelection();
+  document.querySelectorAll("#cueBody tr").forEach((tr, i) => {
+    tr.classList.toggle("selected-cue", i === state.selectedCueIdx);
+  });
+  drawTimeline();
+}
+
+function syncInspectorFromSelection() {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) {
+    $("selectedCueBadge").textContent = "No cue selected";
+    $("selCueText").value = "";
+    $("selCueStart").value = "0.000";
+    $("selCueEnd").value = "0.000";
+    return;
+  }
+  $("selectedCueBadge").textContent = `Cue #${state.selectedCueIdx + 1} (${(c.end - c.start).toFixed(2)}s)`;
+  $("selCueText").value = c.text;
+  $("selCueStart").value = Number(c.start).toFixed(3);
+  $("selCueEnd").value = Number(c.end).toFixed(3);
+}
+
+$("selCueText").addEventListener("change", () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  pushUndo();
+  c.text = $("selCueText").value;
+  c.words = [];
+  renderCueTable();
+  drawTimeline();
+});
+
+$("selCueStart").addEventListener("change", () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  pushUndo();
+  c.start = Number(Math.max(0, Number($("selCueStart").value)).toFixed(3));
+  if (c.end <= c.start) c.end = Number((c.start + 0.5).toFixed(3));
+  renderCueTable();
+  drawTimeline();
+});
+
+$("selCueEnd").addEventListener("change", () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  pushUndo();
+  c.end = Number(Math.max(c.start + 0.15, Number($("selCueEnd").value)).toFixed(3));
+  renderCueTable();
+  drawTimeline();
+});
+
+function nudgeSelected(field, dir) {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return toast("Select a cue first.");
+  pushUndo();
+  const step = state.settings.nudgeStep || 0.1;
+  if (field === "start") {
+    c.start = Number(Math.max(0, Math.min(c.end - 0.15, c.start + dir * step)).toFixed(3));
+  } else {
+    c.end = Number(Math.max(c.start + 0.15, c.end + dir * step).toFixed(3));
+  }
+  syncInspectorFromSelection();
+  renderCueTable();
+  drawTimeline();
+}
+
+$("btnInMinus").onclick = () => nudgeSelected("start", -1);
+$("btnInPlus").onclick = () => nudgeSelected("start", 1);
+$("btnOutMinus").onclick = () => nudgeSelected("end", -1);
+$("btnOutPlus").onclick = () => nudgeSelected("end", 1);
+
+function setSelectedInNow() {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return toast("Select a cue first.");
+  pushUndo();
+  c.start = Number((player.currentTime || 0).toFixed(3));
+  if (c.end <= c.start + 0.15) c.end = Number((c.start + state.settings.defaultDur).toFixed(3));
+  syncInspectorFromSelection();
+  renderCueTable();
+  drawTimeline();
+}
+
+function setSelectedOutNow() {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return toast("Select a cue first.");
+  pushUndo();
+  c.end = Number(Math.max(c.start + 0.15, player.currentTime || 0).toFixed(3));
+  syncInspectorFromSelection();
+  renderCueTable();
+  drawTimeline();
+}
+
+$("btnSetInPlayhead").onclick = setSelectedInNow;
+$("btnSetOutPlayhead").onclick = setSelectedOutNow;
+$("btnSelPlay").onclick = () => {
+  const c = state.cues[state.selectedCueIdx];
+  if (!c) return;
+  player.currentTime = c.start;
+  player.play().catch(() => {});
+};
+$("btnSelSplit").onclick = () => {
+  const idx = state.selectedCueIdx;
+  const c = state.cues[idx];
+  if (!c) return;
+  pushUndo();
+  const tNow = player.currentTime || 0;
+  const splitAt = tNow > c.start + 0.2 && tNow < c.end - 0.2 ? Number(tNow.toFixed(3)) : Number(((c.start + c.end) / 2).toFixed(3));
+  const words = c.text.split(/\s+/);
+  const half = Math.max(1, Math.floor(words.length / 2));
+  const left = words.slice(0, half).join(" ");
+  const right = words.slice(half).join(" ") || left;
+  const oldEnd = c.end;
+  c.text = left;
+  c.end = splitAt;
+  c.words = [];
+  state.cues.splice(idx + 1, 0, { index: idx + 2, start: splitAt, end: oldEnd, text: right, words: [] });
+  renderCueTable();
+  selectCue(idx + 1, false);
+};
+$("btnSelMerge").onclick = () => {
+  const idx = state.selectedCueIdx;
+  if (idx < 0 || idx + 1 >= state.cues.length) return;
+  pushUndo();
+  const c = state.cues[idx];
+  const next = state.cues[idx + 1];
+  c.end = next.end;
+  c.text = `${c.text}\n${next.text}`.trim();
+  c.words = [];
+  state.cues.splice(idx + 1, 1);
+  renderCueTable();
+  selectCue(idx, false);
+};
+$("btnSelDelete").onclick = () => {
+  const idx = state.selectedCueIdx;
+  if (idx < 0) return;
+  pushUndo();
+  state.cues.splice(idx, 1);
+  state.selectedCueIdx = Math.min(idx, state.cues.length - 1);
+  renderCueTable();
+  syncInspectorFromSelection();
+  drawTimeline();
+};
+
+// --- QUICK LYRIC ADD & TAP-TO-SYNC STAMPING ---
+function stampLyricAtPlayhead(text) {
+  const clean = (text || "").trim() || "New lyric line";
+  pushUndo();
+  const t = Number((player.currentTime || 0).toFixed(3));
+  const gap = state.settings.stampGap ?? 0.05;
+  const dur = state.settings.defaultDur || 2.8;
+
+  // Optionally auto-close any earlier cue still open at playhead
+  if (state.settings.autoClosePrev) {
+    for (let i = state.cues.length - 1; i >= 0; i--) {
+      if (state.cues[i].start < t && state.cues[i].end > t - gap) {
+        state.cues[i].end = Number(Math.max(state.cues[i].start + 0.2, t - gap).toFixed(3));
+        break;
+      }
+    }
+  }
+
+  const newCue = { index: 0, start: t, end: Number((t + dur).toFixed(3)), text: clean, words: [] };
+  state.cues.push(newCue);
+  state.cues.sort((a, b) => a.start - b.start);
+  const newIdx = state.cues.indexOf(newCue);
+  renderCueTable();
+  selectCue(newIdx, false);
+  return newIdx;
+}
+
+$("quickLyricInput").addEventListener("input", () => {
+  if (state.settings.pauseOnQuickType && !player.paused) player.pause();
+});
+$("quickLyricInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    const val = $("quickLyricInput").value.trim();
+    if (!val) return;
+    stampLyricAtPlayhead(val);
+    $("quickLyricInput").value = "";
+    toast(`Stamped lyric at ${formatReadout(player.currentTime || 0)}`);
+  }
+});
+$("btnQuickStamp").onclick = () => {
+  const val = $("quickLyricInput").value.trim();
+  stampLyricAtPlayhead(val || "New lyric line");
+  $("quickLyricInput").value = "";
+};
+
+function loadTapQueueFromText(raw) {
+  state.tapQueue = String(raw || "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim())
+    .filter((l) => l && !/^\[[a-z]{2,8}:.*\]$/i.test(l));
+  state.tapIdx = 0;
+  updateTapQueueUi();
+}
+
+function updateTapQueueUi() {
+  const rem = Math.max(0, state.tapQueue.length - state.tapIdx);
+  $("tapQueueBadge").textContent = `${rem} / ${state.tapQueue.length} remaining`;
+  if (!state.tapQueue.length) {
+    $("tapNextPreview").textContent = "Queue empty — paste lyrics above or click Pull Tab 2";
+  } else if (state.tapIdx >= state.tapQueue.length) {
+    $("tapNextPreview").textContent = "✓ All queued lyrics stamped! Click Reset #1 to restart.";
+  } else {
+    $("tapNextPreview").textContent = `Next [#${state.tapIdx + 1}]: ${state.tapQueue[state.tapIdx]}`;
+  }
+}
+
+function stampNextQueuedLyric() {
+  if (!state.tapQueue.length) {
+    $("tapSyncDrawer").open = true;
+    return toast("Load lyrics into the Tap-to-Sync queue first!");
+  }
+  if (state.tapIdx >= state.tapQueue.length) {
+    return toast("All queued lyrics are already stamped!");
+  }
+  const line = state.tapQueue[state.tapIdx];
+  stampLyricAtPlayhead(line);
+  state.tapIdx += 1;
+  updateTapQueueUi();
+  toast(`Stamped #${state.tapIdx}: ${line.slice(0, 32)}`);
+}
+
+$("btnLoadTapQueue").onclick = () => {
+  loadTapQueueFromText($("tapLyricsInput").value);
+  toast(`Loaded ${state.tapQueue.length} lines into Tap-to-Sync queue.`);
+};
+$("btnPullTab2Lyrics").onclick = () => {
+  const ref = $("referenceLyrics").value.trim();
+  if (!ref) return toast("No lyrics in Tab 2 yet.");
+  $("tapLyricsInput").value = ref;
+  loadTapQueueFromText(ref);
+  toast(`Pulled ${state.tapQueue.length} lines from Tab 2.`);
+};
+$("btnResetTapIdx").onclick = () => {
+  state.tapIdx = 0;
+  updateTapQueueUi();
+};
+$("btnTapStamp").onclick = stampNextQueuedLyric;
+
+// --- GLOBAL KEYBOARD SHORTCUTS (PROPER SUBTITLE EDITOR FEEL!) ---
+window.addEventListener("keydown", (e) => {
+  if (!isEditorActive()) return;
+  if ($("settingsModal").classList.contains("open")) {
+    if (e.key === "Escape") closeSettingsModal();
+    return;
+  }
+  const tag = (document.activeElement?.tagName || "").toUpperCase();
+  const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+  // Combos that work EVEN WHILE typing inside a lyric box
+  if (e.ctrlKey && e.code === "Space") {
+    e.preventDefault();
+    togglePlayPause();
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    $("btnSaveEdits").click();
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "z" && !isTyping) {
+    e.preventDefault();
+    $("btnUndo").click();
+    return;
+  }
+  if (e.altKey && e.key === "ArrowLeft") {
+    e.preventDefault();
+    seekBy(-(e.shiftKey ? state.settings.seekFine : state.settings.seekNormal));
+    return;
+  }
+  if (e.altKey && e.key === "ArrowRight") {
+    e.preventDefault();
+    seekBy(e.shiftKey ? state.settings.seekFine : state.settings.seekNormal);
+    return;
+  }
+  if (e.altKey && e.key === "ArrowUp") {
+    e.preventDefault();
+    if (state.cues.length) selectCue(Math.max(0, state.selectedCueIdx - 1), true);
+    return;
+  }
+  if (e.altKey && e.key === "ArrowDown") {
+    e.preventDefault();
+    if (state.cues.length) selectCue(Math.min(state.cues.length - 1, state.selectedCueIdx + 1), true);
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    setSelectedInNow();
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    setSelectedOutNow();
+    return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    $("btnLoopCue").click();
+    return;
+  }
+
+  // Single-key shortcuts when not typing text
+  if (isTyping) return;
+
+  if (e.code === "Space") {
+    e.preventDefault();
+    togglePlayPause();
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    const step = e.ctrlKey ? state.settings.seekJump : e.shiftKey ? state.settings.seekFine : state.settings.seekNormal;
+    seekBy(-step);
+  } else if (e.key === "ArrowRight") {
+    e.preventDefault();
+    const step = e.ctrlKey ? state.settings.seekJump : e.shiftKey ? state.settings.seekFine : state.settings.seekNormal;
+    seekBy(step);
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    if (state.cues.length) selectCue(Math.max(0, (state.selectedCueIdx < 0 ? 0 : state.selectedCueIdx - 1)), true);
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    if (state.cues.length) selectCue(Math.min(state.cues.length - 1, state.selectedCueIdx + 1), true);
+  } else if (e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    setSelectedInNow();
+  } else if (e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    setSelectedOutNow();
+  } else if (e.key.toLowerCase() === "l") {
+    e.preventDefault();
+    $("btnLoopCue").click();
+  } else if (e.key.toLowerCase() === "t") {
+    e.preventDefault();
+    stampNextQueuedLyric();
+  } else if (e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    stampLyricAtPlayhead("New lyric line");
+    $("selCueText").focus();
+    $("selCueText").select();
+  }
+});
+
+// --- EDITOR SETTINGS MODAL ---
+function applyEditorSettingsToUi() {
+  const s = state.settings;
+  $("subtitleOverlay").style.fontSize = `${s.overlaySize || 18}px`;
+  $("chkAutoFollow").checked = !!s.autoFollow;
+  $("btnInMinus").textContent = `-${s.nudgeStep}s`;
+  $("btnInPlus").textContent = `+${s.nudgeStep}s`;
+  $("btnOutMinus").textContent = `-${s.nudgeStep}s`;
+  $("btnOutPlus").textContent = `+${s.nudgeStep}s`;
+  const seekBtns = document.querySelectorAll("[data-seek]");
+  if (seekBtns.length === 6) {
+    seekBtns[0].dataset.seek = String(-s.seekJump); seekBtns[0].textContent = `« ${s.seekJump}s`;
+    seekBtns[1].dataset.seek = String(-s.seekNormal); seekBtns[1].textContent = `‹ ${s.seekNormal}s`;
+    seekBtns[2].dataset.seek = String(-s.seekFine); seekBtns[2].textContent = `-${s.seekFine}`;
+    seekBtns[3].dataset.seek = String(s.seekFine); seekBtns[3].textContent = `+${s.seekFine}`;
+    seekBtns[4].dataset.seek = String(s.seekNormal); seekBtns[4].textContent = `${s.seekNormal}s ›`;
+    seekBtns[5].dataset.seek = String(s.seekJump); seekBtns[5].textContent = `${s.seekJump}s »`;
+  }
+  drawTimeline();
+}
+
+function openSettingsModal() {
+  const s = state.settings;
+  $("setSeekNormal").value = s.seekNormal;
+  $("setSeekFine").value = s.seekFine;
+  $("setSeekJump").value = s.seekJump;
+  $("setNudgeStep").value = s.nudgeStep;
+  $("setDefaultDur").value = s.defaultDur;
+  $("setStampGap").value = s.stampGap;
+  $("setOverlaySize").value = s.overlaySize;
+  $("setDefaultZoom").value = s.defaultZoom;
+  $("setShowWaveform").checked = !!s.showWaveform;
+  $("setAutoFollow").checked = !!s.autoFollow;
+  $("setAutoClosePrev").checked = !!s.autoClosePrev;
+  $("setPauseOnQuickType").checked = !!s.pauseOnQuickType;
+  $("settingsModal").classList.add("open");
+}
+
+function closeSettingsModal() {
+  $("settingsModal").classList.remove("open");
+}
+
+$("btnEditorSettings").onclick = openSettingsModal;
+$("btnTopSettings").onclick = openSettingsModal;
+$("btnCloseSettings").onclick = closeSettingsModal;
+$("settingsModal").addEventListener("click", (e) => {
+  if (e.target === $("settingsModal")) closeSettingsModal();
+});
+$("btnOpenCloudTab").onclick = () => {
+  closeSettingsModal();
+  switchTab("storage");
+};
+$("btnResetSettings").onclick = () => {
+  state.settings = { ...DEFAULT_EDITOR_SETTINGS };
+  localStorage.setItem("subgen_editor_settings", JSON.stringify(state.settings));
+  state.timelineZoom = state.settings.defaultZoom;
+  openSettingsModal();
+  applyEditorSettingsToUi();
+  toast("Reset editor settings to defaults.");
+};
+$("btnSaveSettings").onclick = () => {
+  state.settings = {
+    seekNormal: Math.max(0.1, Number($("setSeekNormal").value) || 1.0),
+    seekFine: Math.max(0.05, Number($("setSeekFine").value) || 0.25),
+    seekJump: Math.max(1.0, Number($("setSeekJump").value) || 5.0),
+    nudgeStep: Math.max(0.02, Number($("setNudgeStep").value) || 0.1),
+    defaultDur: Math.max(0.5, Number($("setDefaultDur").value) || 2.8),
+    stampGap: Math.max(0, Number($("setStampGap").value) || 0.05),
+    overlaySize: Math.max(12, Math.min(34, Number($("setOverlaySize").value) || 18)),
+    defaultZoom: Math.max(10, Math.min(200, Number($("setDefaultZoom").value) || 45)),
+    showWaveform: $("setShowWaveform").checked,
+    autoFollow: $("setAutoFollow").checked,
+    autoClosePrev: $("setAutoClosePrev").checked,
+    pauseOnQuickType: $("setPauseOnQuickType").checked,
+  };
+  state.timelineZoom = state.settings.defaultZoom;
+  localStorage.setItem("subgen_editor_settings", JSON.stringify(state.settings));
+  applyEditorSettingsToUi();
+  closeSettingsModal();
+  toast("Editor settings saved!");
+};
 
 function renderCueTable() {
   $("cueCount").textContent = state.cues.length;
@@ -461,6 +1294,7 @@ function renderCueTable() {
     const warns = warnByCue[c.index] || [];
     const tr = document.createElement("tr");
     if (warns.length) tr.classList.add("warn-cue");
+    if (idx === state.selectedCueIdx) tr.classList.add("selected-cue");
     tr.innerHTML = `
       <td><strong>${c.index}</strong></td>
       <td><input class="time-in" type="number" step="0.05" value="${Number(c.start).toFixed(3)}" data-f="start" /></td>
@@ -481,64 +1315,62 @@ function renderCueTable() {
         </div>
       </td>`;
 
+    tr.addEventListener("click", () => selectCue(idx, false));
     tr.querySelector('[data-f="start"]').onchange = (e) => {
       pushUndo();
       c.start = Math.max(0, Number(e.target.value));
       renderCueTable();
+      syncInspectorFromSelection();
+      drawTimeline();
     };
     tr.querySelector('[data-f="end"]').onchange = (e) => {
       pushUndo();
       c.end = Math.max(c.start + 0.1, Number(e.target.value));
       renderCueTable();
+      syncInspectorFromSelection();
+      drawTimeline();
     };
     tr.querySelector(".cue-text").onchange = (e) => {
       pushUndo();
       c.text = e.target.value;
       c.words = [];
+      syncInspectorFromSelection();
+      drawTimeline();
     };
-    tr.querySelector('[data-act="seek"]').onclick = () => {
-      player.currentTime = c.start;
+    tr.querySelector('[data-act="seek"]').onclick = (e) => {
+      e.stopPropagation();
+      selectCue(idx, true);
       player.play().catch(() => {});
     };
-    tr.querySelector('[data-act="setStart"]').onclick = () => {
+    tr.querySelector('[data-act="setStart"]').onclick = (e) => {
+      e.stopPropagation();
       pushUndo();
-      c.start = Number(player.currentTime.toFixed(3));
-      if (c.end <= c.start) c.end = Number((c.start + 1.0).toFixed(3));
+      c.start = Number((player.currentTime || 0).toFixed(3));
+      if (c.end <= c.start) c.end = Number((c.start + state.settings.defaultDur).toFixed(3));
       renderCueTable();
+      selectCue(idx, false);
     };
-    tr.querySelector('[data-act="setEnd"]').onclick = () => {
+    tr.querySelector('[data-act="setEnd"]').onclick = (e) => {
+      e.stopPropagation();
       pushUndo();
-      c.end = Math.max(c.start + 0.1, Number(player.currentTime.toFixed(3)));
+      c.end = Math.max(c.start + 0.1, Number((player.currentTime || 0).toFixed(3)));
       renderCueTable();
+      selectCue(idx, false);
     };
-    tr.querySelector('[data-act="split"]').onclick = () => {
-      pushUndo();
-      const mid = Number(((c.start + c.end) / 2).toFixed(3));
-      const words = c.text.split(/\s+/);
-      const half = Math.max(1, Math.floor(words.length / 2));
-      const left = words.slice(0, half).join(" ");
-      const right = words.slice(half).join(" ") || left;
-      c.text = left;
-      const oldEnd = c.end;
-      c.end = mid;
-      c.words = [];
-      state.cues.splice(idx + 1, 0, { index: idx + 2, start: mid, end: oldEnd, text: right, words: [] });
-      renderCueTable();
+    tr.querySelector('[data-act="split"]').onclick = (e) => {
+      e.stopPropagation();
+      selectCue(idx, false);
+      $("btnSelSplit").click();
     };
-    tr.querySelector('[data-act="merge"]').onclick = () => {
-      if (idx + 1 >= state.cues.length) return;
-      pushUndo();
-      const next = state.cues[idx + 1];
-      c.end = next.end;
-      c.text = `${c.text}\n${next.text}`.trim();
-      c.words = [];
-      state.cues.splice(idx + 1, 1);
-      renderCueTable();
+    tr.querySelector('[data-act="merge"]').onclick = (e) => {
+      e.stopPropagation();
+      selectCue(idx, false);
+      $("btnSelMerge").click();
     };
-    tr.querySelector('[data-act="del"]').onclick = () => {
-      pushUndo();
-      state.cues.splice(idx, 1);
-      renderCueTable();
+    tr.querySelector('[data-act="del"]').onclick = (e) => {
+      e.stopPropagation();
+      selectCue(idx, false);
+      $("btnSelDelete").click();
     };
     tbody.appendChild(tr);
   });
@@ -548,19 +1380,20 @@ function renderCueTable() {
   } else {
     $("qaBanner").textContent = `${state.cues.length} cues loaded. Click "Re-check QA" to inspect CPS/overlaps.`;
   }
+  syncInspectorFromSelection();
+  drawTimeline();
 }
 
 $("btnAddCueHere").onclick = () => {
-  pushUndo();
-  const t = Number((player.currentTime || 0).toFixed(3));
-  state.cues.push({ index: state.cues.length + 1, start: t, end: Number((t + 2.5).toFixed(3)), text: "New subtitle line", words: [] });
-  state.cues.sort((a, b) => a.start - b.start);
-  renderCueTable();
+  stampLyricAtPlayhead("New lyric line");
+  $("selCueText").focus();
+  $("selCueText").select();
 };
 
 $("btnUndo").onclick = () => {
   if (!state.undoStack.length) return toast("Nothing to undo.");
   state.cues = JSON.parse(state.undoStack.pop());
+  state.selectedCueIdx = Math.min(state.selectedCueIdx, state.cues.length - 1);
   renderCueTable();
   toast("Undid last edit.");
 };
@@ -614,6 +1447,8 @@ $("btnSaveEdits").onclick = async () => {
 };
 
 $("btnGoRelease").onclick = () => switchTab("release");
+
+applyEditorSettingsToUi();
 
 // TAB 3: LOCAL-FIRST ONLINE REINFORCEMENT
 $("btnInspectGaps").onclick = async () => {

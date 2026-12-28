@@ -15,7 +15,10 @@
         <p class="subtitle">Portable Video &amp; Music Subtitle Workbench</p>
       </div>
     </div>
-    <div id="hwBadge" class="hw-badge">Checking hardware...</div>
+    <div class="row">
+      <div id="hwBadge" class="hw-badge">Checking hardware...</div>
+      <button class="btn small secondary" id="btnTopSettings" title="Editor & Timeline Settings">⚙️ Settings</button>
+    </div>
   </header>
 
   <nav class="stepper" id="stepper">
@@ -220,6 +223,7 @@
           <textarea id="referenceLyrics" rows="12" placeholder="Paste official lyrics or .lrc synced text here, or select a search result on the left..."></textarea>
           <div class="btn-group mt-12">
             <button class="btn primary" id="btnCompareLyrics">Compare vs Generated</button>
+            <button class="btn secondary" id="btnSendToTapSync">🎵 Send to Tap-to-Sync Queue</button>
             <button class="btn secondary" id="btnAdoptLrc">Adopt Synced LRC Timings</button>
             <button class="btn secondary" id="btnMapLyrics">Map Clean Text to Current Timings</button>
             <button class="btn ghost" id="btnSendToPrompt">Send as Whisper Hint</button>
@@ -243,15 +247,30 @@
       </div>
     </section>
 
-    <!-- TAB 3: MANUAL EDITOR -->
+    <!-- TAB 3: MANUAL STUDIO EDITOR -->
     <section class="panel" id="tab-editor">
-      <div class="editor-layout">
+      <!-- Keyboard Shortcut Bar -->
+      <div class="shortcut-bar">
+        <span><kbd>Space</kbd> / <kbd>Ctrl+Space</kbd> Play/Pause</span>
+        <span><kbd>←</kbd> <kbd>→</kbd> ±1s (<kbd>Shift</kbd> ±0.25s, <kbd>Ctrl</kbd> ±5s)</span>
+        <span><kbd>I</kbd> / <kbd>O</kbd> Set In / Out</span>
+        <span><kbd>L</kbd> Loop Cue</span>
+        <span><kbd>T</kbd> Stamp Next Lyric</span>
+        <span><kbd>N</kbd> Quick Add</span>
+        <span><kbd>↑</kbd> <kbd>↓</kbd> Prev / Next Cue</span>
+        <span><kbd>Ctrl+Z</kbd> Undo</span>
+        <span><kbd>Ctrl+S</kbd> Save</span>
+      </div>
+
+      <!-- Top Studio Deck: Video Preview (left) + Selected Cue & Lyric Stamper (right) -->
+      <div class="studio-top">
         <div class="card player-card">
           <div class="row between">
             <h2>Media Preview</h2>
             <div class="row">
-              <label class="muted">Speed:</label>
-              <select id="playbackRate" class="compact">
+              <span id="playheadReadout" class="mono pill">00:00.000</span>
+              <select id="playbackRate" class="compact" title="Playback Speed">
+                <option value="0.5">0.5x</option>
                 <option value="0.75">0.75x</option>
                 <option value="1" selected>1.0x</option>
                 <option value="1.25">1.25x</option>
@@ -263,64 +282,124 @@
             <video id="mediaPlayer" controls preload="metadata"></video>
             <div id="subtitleOverlay" class="sub-overlay"></div>
           </div>
-          <div class="row between mt-8">
-            <span id="playheadReadout" class="mono">00:00.000</span>
+          <div class="transport-bar mt-8">
+            <button class="btn small ghost" data-seek="-5" title="Back 5s (Ctrl+←)">« 5s</button>
+            <button class="btn small ghost" data-seek="-1" title="Back 1s (←)">‹ 1s</button>
+            <button class="btn small ghost" data-seek="-0.25" title="Back 0.25s (Shift+←)">-0.25</button>
+            <button class="btn small primary" id="btnPlayPause" title="Play / Pause (Space)">▶ Play</button>
+            <button class="btn small ghost" data-seek="0.25" title="Forward 0.25s (Shift+→)">+0.25</button>
+            <button class="btn small ghost" data-seek="1" title="Forward 1s (→)">1s ›</button>
+            <button class="btn small ghost" data-seek="5" title="Forward 5s (Ctrl+→)">5s »</button>
+            <button class="btn small secondary" id="btnLoopCue" title="Loop selected cue (L)">🔁 Loop Cue</button>
+          </div>
+        </div>
+
+        <div class="card inspector-card">
+          <div class="row between">
+            <h2>Quick Lyric Editor <span id="selectedCueBadge" class="pill">No cue selected</span></h2>
             <div class="btn-group">
-              <button class="btn small secondary" id="btnAddCueHere">+ Add Cue at Playhead</button>
-              <button class="btn small secondary" id="btnSaveEdits">Save Edits</button>
-              <button class="btn small secondary" id="btnRunQa">Re-check QA</button>
+              <button class="btn small secondary" id="btnSaveEdits" title="Ctrl+S">💾 Save</button>
+              <button class="btn small ghost" id="btnUndo" title="Ctrl+Z">↶ Undo</button>
+              <button class="btn small primary" id="btnGoRelease">Next: Release →</button>
+            </div>
+          </div>
+
+          <!-- Selected Cue Direct Editor -->
+          <div class="selected-editor">
+            <textarea id="selCueText" rows="2" placeholder="Click a cue on the timeline or table to edit its text here... (Ctrl+Space plays/pauses while typing)"></textarea>
+            <div class="row between mt-8 wrap">
+              <div class="btn-group">
+                <span class="muted">In:</span>
+                <button class="btn small ghost" id="btnInMinus">-0.1s</button>
+                <input id="selCueStart" class="time-in" type="number" step="0.05" value="0.000" />
+                <button class="btn small ghost" id="btnInPlus">+0.1s</button>
+                <button class="btn small secondary" id="btnSetInPlayhead" title="Shortcut: I">[In = Now</button>
+              </div>
+              <div class="btn-group">
+                <span class="muted">Out:</span>
+                <button class="btn small ghost" id="btnOutMinus">-0.1s</button>
+                <input id="selCueEnd" class="time-in" type="number" step="0.05" value="0.000" />
+                <button class="btn small ghost" id="btnOutPlus">+0.1s</button>
+                <button class="btn small secondary" id="btnSetOutPlayhead" title="Shortcut: O">Out = Now]</button>
+              </div>
+            </div>
+            <div class="btn-group mt-8">
+              <button class="btn small secondary" id="btnSelPlay">▶ Play Cue</button>
+              <button class="btn small ghost" id="btnSelSplit">✂ Split at Playhead</button>
+              <button class="btn small ghost" id="btnSelMerge">⤵ Merge Next</button>
+              <button class="btn small danger" id="btnSelDelete">✕ Delete</button>
             </div>
           </div>
 
           <hr class="sep" />
-          <div class="toolbar-grid">
-            <div>
-              <label class="label-sm">Global Time Shift (all cues)</label>
+
+          <!-- Easy Lyric Adding: Instant Stamp + Tap-to-Sync Queue -->
+          <div class="quick-add-box">
+            <label class="label-sm">⚡ Quick Add Lyric at Current Playhead (type &amp; press Enter)</label>
+            <div class="row">
+              <input id="quickLyricInput" type="text" placeholder="Type a lyric line and press Enter to stamp at playhead..." />
+              <button class="btn small primary" id="btnQuickStamp">+ Stamp Now</button>
+            </div>
+          </div>
+
+          <details class="tap-sync-box mt-8" id="tapSyncDrawer">
+            <summary><strong>🎵 Tap-to-Sync Lyric Stamping Mode</strong> <span id="tapQueueBadge" class="pill">0 lines queued</span></summary>
+            <p class="hint">Paste lyrics below (or click "Send to Tap-to-Sync" in Tab 2), play the song, and tap <kbd>T</kbd> each time the highlighted line starts!</p>
+            <div class="row">
+              <textarea id="tapLyricsInput" rows="3" placeholder="Paste one lyric line per row..."></textarea>
+              <div class="btn-col">
+                <button class="btn small secondary" id="btnLoadTapQueue">Load Queue</button>
+                <button class="btn small ghost" id="btnPullTab2Lyrics">Pull Tab 2</button>
+                <button class="btn small ghost" id="btnResetTapIdx">Reset #1</button>
+              </div>
+            </div>
+            <div class="tap-next-bar mt-8">
+              <div id="tapNextPreview" class="tap-preview">Queue empty — load lyrics above</div>
+              <button class="btn primary" id="btnTapStamp">⏱ Stamp Next Lyric (<kbd>T</kbd>)</button>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- FULL-WIDTH INTERACTIVE WAVEFORM TIMELINE -->
+      <div class="card timeline-card mt-16">
+        <div class="row between wrap">
+          <div class="row">
+            <h2>Audio Waveform Timeline</h2>
+            <span id="timelineHint" class="muted">Click ruler/waveform to seek • Drag cue to move • Drag left/right edges to trim • Scroll/Ctrl+Wheel to zoom</span>
+          </div>
+          <div class="btn-group">
+            <button class="btn small secondary" id="btnAddCueHere" title="Shortcut: N">+ Cue Here (N)</button>
+            <button class="btn small ghost" id="btnZoomOut" title="Zoom out">🔍−</button>
+            <span id="zoomReadout" class="pill mono">45 px/s</span>
+            <button class="btn small ghost" id="btnZoomIn" title="Zoom in">🔍+</button>
+            <button class="btn small ghost" id="btnZoomFit" title="Fit whole track">Fit</button>
+            <label class="checkbox" style="margin:0 4px"><input type="checkbox" id="chkAutoFollow" checked /> Auto-follow</label>
+            <button class="btn small secondary" id="btnEditorSettings" title="Editor shortcuts, seek steps, default cue duration & overlay settings">⚙️ Settings</button>
+          </div>
+        </div>
+        <div class="timeline-viewport" id="timelineViewport">
+          <canvas id="timelineCanvas" height="164"></canvas>
+        </div>
+      </div>
+
+      <!-- BOTTOM: CUE LIST + TOOLS + ONLINE REINFORCEMENT -->
+      <div class="editor-bottom mt-16">
+        <div class="card cues-card">
+          <div class="row between wrap">
+            <h2>Subtitle Cues (<span id="cueCount">0</span>)</h2>
+            <div class="row wrap">
               <div class="btn-group">
+                <span class="muted">Shift All:</span>
                 <button class="btn small ghost" data-shift="-0.5">-500ms</button>
                 <button class="btn small ghost" data-shift="-0.1">-100ms</button>
                 <button class="btn small ghost" data-shift="0.1">+100ms</button>
                 <button class="btn small ghost" data-shift="0.5">+500ms</button>
               </div>
-            </div>
-            <div>
-              <label class="label-sm">Find &amp; Replace in Subtitles</label>
-              <div class="row">
-                <input id="findText" type="text" placeholder="Find..." />
-                <input id="replaceText" type="text" placeholder="Replace..." />
-                <button class="btn small secondary" id="btnFindReplace">Replace All</button>
-              </div>
+              <button class="btn small secondary" id="btnRunQa">Re-check QA</button>
             </div>
           </div>
-          <div id="qaBanner" class="qa-banner mt-12">No cues loaded yet.</div>
-
-          <hr class="sep" />
-          <h3>✨ Local-First Online Reinforcement</h3>
-          <p class="hint">Run locally first, then optionally repair ONLY skipped gaps &amp; low-confidence clips or polish misheard text online. (Configure keys/GPU in Tab 5; every action supports Undo.)</p>
-          <div class="row">
-            <select id="reinforceProvider">
-              <option value="gemini" selected>Gemini Audio / LLM (best for music &amp; multilingual)</option>
-              <option value="groq">Groq Whisper large-v3-turbo (audio repair)</option>
-              <option value="remote_gpu">Remote GPU Worker (Colab / Kaggle / RunPod)</option>
-              <option value="openai">OpenAI-Compatible LLM (text polish only)</option>
-            </select>
-          </div>
-          <div class="btn-group mt-8">
-            <button class="btn small secondary" id="btnInspectGaps">🔍 Detect Gaps &amp; Weak Clips</button>
-            <button class="btn small primary" id="btnReinforceAudio">🎙️ Repair Gaps/Weak Audio</button>
-            <button class="btn small secondary" id="btnReinforceText">✍️ Polish Draft Text</button>
-          </div>
-          <div id="reinforceStatus" class="hint mt-8"></div>
-        </div>
-
-        <div class="card cues-card">
-          <div class="row between">
-            <h2>Subtitle Cues (<span id="cueCount">0</span>)</h2>
-            <div class="btn-group">
-              <button class="btn small ghost" id="btnUndo">↶ Undo</button>
-              <button class="btn small primary" id="btnGoRelease">Next: Metadata &amp; Release →</button>
-            </div>
-          </div>
+          <div id="qaBanner" class="qa-banner mt-8">No cues loaded yet.</div>
           <div class="table-wrap cues-scroll">
             <table class="cue-table">
               <thead>
@@ -336,6 +415,31 @@
               <tbody id="cueBody"></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="card tools-side-card">
+          <h3>Find &amp; Replace</h3>
+          <div class="row">
+            <input id="findText" type="text" placeholder="Find..." />
+            <input id="replaceText" type="text" placeholder="Replace..." />
+          </div>
+          <button class="btn small secondary full mt-8" id="btnFindReplace">Replace All</button>
+
+          <hr class="sep" />
+          <h3>✨ Local-First Online Reinforcement</h3>
+          <p class="hint">Repair ONLY skipped gaps &amp; low-confidence clips or polish misheard text online. (Configure keys/GPU in Tab 5; every action supports Undo.)</p>
+          <select id="reinforceProvider">
+            <option value="gemini" selected>Gemini Audio / LLM (best for music &amp; multilingual)</option>
+            <option value="groq">Groq Whisper large-v3-turbo (audio repair)</option>
+            <option value="remote_gpu">Remote GPU Worker (Colab / Kaggle / RunPod)</option>
+            <option value="openai">OpenAI-Compatible LLM (text polish only)</option>
+          </select>
+          <div class="btn-group mt-8">
+            <button class="btn small secondary" id="btnInspectGaps">🔍 Detect Gaps</button>
+            <button class="btn small primary" id="btnReinforceAudio">🎙️ Repair Gaps</button>
+            <button class="btn small secondary" id="btnReinforceText">✍️ Polish Text</button>
+          </div>
+          <div id="reinforceStatus" class="hint mt-8"></div>
         </div>
       </div>
     </section>
@@ -514,6 +618,64 @@
       </div>
     </section>
   </main>
+
+  <!-- EDITOR SETTINGS MODAL -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal-box">
+      <div class="row between">
+        <h2>⚙️ Editor &amp; Timeline Settings</h2>
+        <button class="btn small ghost" id="btnCloseSettings">✕</button>
+      </div>
+      <p class="hint">Customize keyboard seek steps, lyric stamping defaults, waveform, and video preview overlay. Saved automatically in your browser.</p>
+      <div class="form-grid">
+        <div>
+          <label>Arrow Seek Step (← / →) [sec]</label>
+          <input id="setSeekNormal" type="number" step="0.1" min="0.1" max="15" value="1.0" />
+        </div>
+        <div>
+          <label>Fine Seek Step (Shift+← / →) [sec]</label>
+          <input id="setSeekFine" type="number" step="0.05" min="0.05" max="5" value="0.25" />
+        </div>
+        <div>
+          <label>Jump Seek Step (Ctrl+← / →) [sec]</label>
+          <input id="setSeekJump" type="number" step="0.5" min="1" max="30" value="5.0" />
+        </div>
+        <div>
+          <label>In / Out Nudge Button Step [sec]</label>
+          <input id="setNudgeStep" type="number" step="0.05" min="0.02" max="2" value="0.1" />
+        </div>
+        <div>
+          <label>Default New Lyric Duration [sec]</label>
+          <input id="setDefaultDur" type="number" step="0.2" min="0.5" max="15" value="2.8" />
+        </div>
+        <div>
+          <label>Min Gap Between Stamped Lines [sec]</label>
+          <input id="setStampGap" type="number" step="0.01" min="0" max="0.5" value="0.05" />
+        </div>
+        <div>
+          <label>Video Subtitle Overlay Font Size [px]</label>
+          <input id="setOverlaySize" type="number" step="1" min="12" max="34" value="18" />
+        </div>
+        <div>
+          <label>Default Timeline Zoom [px/sec]</label>
+          <input id="setDefaultZoom" type="number" step="5" min="10" max="200" value="45" />
+        </div>
+      </div>
+      <div class="mt-12">
+        <label class="checkbox"><input type="checkbox" id="setShowWaveform" checked /> Show audio waveform bars behind timeline cues</label>
+        <label class="checkbox mt-8"><input type="checkbox" id="setAutoFollow" checked /> Auto-scroll timeline to follow playhead</label>
+        <label class="checkbox mt-8"><input type="checkbox" id="setAutoClosePrev" checked /> Auto-trim previous cue end when stamping a new lyric at playhead</label>
+        <label class="checkbox mt-8"><input type="checkbox" id="setPauseOnQuickType" /> Auto-pause playback when typing in Quick Add box</label>
+      </div>
+      <div class="row between mt-16">
+        <button class="btn small ghost" id="btnResetSettings">Reset Defaults</button>
+        <div class="btn-group">
+          <button class="btn small secondary" id="btnOpenCloudTab">☁ Cloud / GPU Settings</button>
+          <button class="btn primary" id="btnSaveSettings">✓ Apply &amp; Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast"></div>
   <script src="/app.js"></script>
