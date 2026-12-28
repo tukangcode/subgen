@@ -1,7 +1,7 @@
 """Self-contained Remote GPU Worker for Subgen Studio (Colab / Kaggle / RunPod).
 
-Runs neural vocal separation (audio-separator BS-RoFormer/MDX-Net or Demucs)
-+ faster-whisper large-v3 / large-v3-turbo on CUDA float16 in ~15-30s per song.
+Uses async job submission (POST /jobs + GET /jobs/{id}) so long vocal separation,
+first-time model downloads, and long videos NEVER hit Cloudflare's 100s HTTP 524 timeout!
 
 Usage:
     SUBGEN_WORKER_TOKEN=mysecret uvicorn subgen_gpu_worker:app --host 0.0.0.0 --port 8899
@@ -12,6 +12,9 @@ import importlib.util
 import os
 import subprocess
 import tempfile
+import threading
+import time
+import uuid
 import wave
 from pathlib import Path
 from typing import Any
@@ -19,12 +22,14 @@ from typing import Any
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 
-app = FastAPI(title="Subgen Remote GPU Worker", version="0.3.0")
+app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.1")
 
 WORKER_TOKEN = os.environ.get("SUBGEN_WORKER_TOKEN", "").strip()
 DEFAULT_MODEL = os.environ.get("SUBGEN_GPU_MODEL", "large-v3-turbo")
 SEP_MODEL = os.environ.get("SUBGEN_SEP_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
 _WHISPER_CACHE: dict[str, Any] = {}
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
 
 
 def _verify_auth(authorization: str | None = Header(default=None)) -> None:
@@ -105,50 +110,49 @@ def _get_whisper(model_size: str):
     return _WHISPER_CACHE[key]
 
 
-@app.get("/health", dependencies=[Depends(_verify_auth)])
-def health() -> dict[str, Any]:
-    return {
-        "status": "ok",
-        "version": "0.3.0",
-        "gpu": _detect_gpu(),
-        "engines": {
-            "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
-            "audio_separator": importlib.util.find_spec("audio_separator") is not None,
-            "demucs": importlib.util.find_spec("demucs") is not None,
-        },
-        "default_model": DEFAULT_MODEL,
-        "separator_model": SEP_MODEL,
-    }
-
-
-@app.post("/transcribe", dependencies=[Depends(_verify_auth)])
-async def transcribe(
-    file: UploadFile = File(...),
-    mode: str = Form("music"),
-    model_size: str = Form(DEFAULT_MODEL),
-    language: str = Form("auto"),
-    separate_vocals: str = Form("true"),
-    beam_size: int = Form(5),
-    word_timestamps: str = Form("true"),
-    initial_prompt: str = Form(""),
+def _run_gpu_pipeline(
+    raw_bytes: bytes,
+    filename: str,
+    mode: str,
+    model_size: str,
+    language: str,
+    task: str,
+    separate_vocals: bool,
+    beam_size: int,
+    word_timestamps: bool,
+    initial_prompt: str,
+    status_cb=None,
 ) -> dict[str, Any]:
+    def _upd(stage: str, pct: int, msg: str) -> None:
+        if status_cb:
+            status_cb(stage, pct, msg)
+
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        in_path = work / (file.filename or "upload.mp3")
-        in_path.write_bytes(await file.read())
+        in_path = work / (filename or "upload.mp3")
+        in_path.write_bytes(raw_bytes)
 
-        do_sep = separate_vocals.lower() in ("true", "1", "yes")
-        wav_16k = _separate_on_gpu(in_path, work) if do_sep else _to_wav_16k(in_path, work / "raw_16k.wav")
+        if separate_vocals:
+            _upd("separating", 22, "Running GPU neural vocal separation (first run downloads model)...")
+            wav_16k = _separate_on_gpu(in_path, work)
+        else:
+            _upd("extracting", 22, "Converting uploaded audio to 16kHz WAV...")
+            wav_16k = _to_wav_16k(in_path, work / "raw_16k.wav")
 
         audio_arr = _load_pcm16(wav_16k)
-        model = _get_whisper(model_size or DEFAULT_MODEL)
+        use_model = model_size or DEFAULT_MODEL
+        _upd("loading_whisper", 50, f"Loading Whisper '{use_model}' on GPU (first run downloads model)...")
+        model = _get_whisper(use_model)
+
         lang = None if language in ("auto", "", None) else language
         is_music = mode == "music"
         use_vad = not is_music
+        _upd("transcribing", 62, f"Transcribing on GPU ({use_model}, lang={language}, beam={beam_size})...")
 
         segs_iter, info = model.transcribe(
             audio_arr,
             language=lang,
+            task="translate" if task == "translate" else "transcribe",
             beam_size=max(1, int(beam_size)),
             temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
             repetition_penalty=1.12,
@@ -156,10 +160,11 @@ async def transcribe(
             no_speech_threshold=0.95 if is_music else 0.6,
             log_prob_threshold=-1.5 if is_music else -1.0,
             initial_prompt=initial_prompt.strip() or None,
-            word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
+            word_timestamps=word_timestamps,
             vad_filter=use_vad,
             condition_on_previous_text=False,
         )
+        total_dur = max(1.0, float(info.duration or (len(audio_arr) / 16000.0)))
         segments: list[dict[str, Any]] = []
         for seg in segs_iter:
             words = [
@@ -183,12 +188,142 @@ async def transcribe(
                     "words": words,
                 }
             )
+            frac = min(1.0, float(seg.end) / total_dur)
+            _upd("transcribing", 62 + int(frac * 34), f"GPU decoding {seg.end:.0f}s / {total_dur:.0f}s ({len(segments)} segments)...")
 
         return {
             "language": info.language,
             "language_probability": round(float(info.language_probability), 3),
             "duration": round(float(info.duration), 3),
-            "model_size": f"remote_gpu:{model_size}",
-            "separated_on_gpu": do_sep,
+            "model_size": f"remote_gpu:{use_model}",
+            "separated_on_gpu": separate_vocals,
             "segments": segments,
         }
+
+
+@app.get("/health", dependencies=[Depends(_verify_auth)])
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": "0.5.1",
+        "async_jobs": True,
+        "gpu": _detect_gpu(),
+        "engines": {
+            "faster_whisper": importlib.util.find_spec("faster_whisper") is not None,
+            "audio_separator": importlib.util.find_spec("audio_separator") is not None,
+            "demucs": importlib.util.find_spec("demucs") is not None,
+        },
+        "default_model": DEFAULT_MODEL,
+        "separator_model": SEP_MODEL,
+    }
+
+
+@app.post("/jobs", dependencies=[Depends(_verify_auth)])
+async def submit_job(
+    file: UploadFile = File(...),
+    mode: str = Form("music"),
+    model_size: str = Form(DEFAULT_MODEL),
+    language: str = Form("auto"),
+    task: str = Form("transcribe"),
+    separate_vocals: str = Form("true"),
+    beam_size: int = Form(5),
+    word_timestamps: str = Form("true"),
+    initial_prompt: str = Form(""),
+) -> dict[str, Any]:
+    """Async job submission — returns immediately (<2s) so Cloudflare never fires HTTP 524!"""
+    raw_bytes = await file.read()
+    filename = file.filename or "upload.mp3"
+    job_id = uuid.uuid4().hex[:12]
+
+    with _JOBS_LOCK:
+        # Keep memory tidy (retain latest 20 jobs)
+        if len(_JOBS) > 20:
+            oldest = sorted(_JOBS.items(), key=lambda kv: kv[1].get("created_at", 0))[:-20]
+            for k, _ in oldest:
+                _JOBS.pop(k, None)
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "stage": "queued",
+            "progress": 5,
+            "message": "Queued on Remote GPU...",
+            "result": None,
+            "error": None,
+            "created_at": time.time(),
+        }
+
+    def _set_status(stage: str, pct: int, msg: str) -> None:
+        with _JOBS_LOCK:
+            if job_id in _JOBS:
+                _JOBS[job_id]["status"] = "running"
+                _JOBS[job_id]["stage"] = stage
+                _JOBS[job_id]["progress"] = pct
+                _JOBS[job_id]["message"] = msg
+
+    def _worker() -> None:
+        try:
+            res = _run_gpu_pipeline(
+                raw_bytes=raw_bytes,
+                filename=filename,
+                mode=mode,
+                model_size=model_size,
+                language=language,
+                task=task,
+                separate_vocals=separate_vocals.lower() in ("true", "1", "yes"),
+                beam_size=beam_size,
+                word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
+                initial_prompt=initial_prompt,
+                status_cb=_set_status,
+            )
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "done"
+                _JOBS[job_id]["stage"] = "done"
+                _JOBS[job_id]["progress"] = 100
+                _JOBS[job_id]["message"] = f"Completed: {len(res.get('segments', []))} segments."
+                _JOBS[job_id]["result"] = res
+        except Exception as exc:
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "error"
+                _JOBS[job_id]["stage"] = "error"
+                _JOBS[job_id]["error"] = str(exc)
+                _JOBS[job_id]["message"] = f"GPU worker error: {exc}"
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(_verify_auth)])
+def get_job(job_id: str) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return dict(job)
+
+
+@app.post("/transcribe", dependencies=[Depends(_verify_auth)])
+async def transcribe(
+    file: UploadFile = File(...),
+    mode: str = Form("music"),
+    model_size: str = Form(DEFAULT_MODEL),
+    language: str = Form("auto"),
+    task: str = Form("transcribe"),
+    separate_vocals: str = Form("true"),
+    beam_size: int = Form(5),
+    word_timestamps: str = Form("true"),
+    initial_prompt: str = Form(""),
+) -> dict[str, Any]:
+    """Legacy synchronous endpoint kept for short clips / backward compatibility."""
+    raw_bytes = await file.read()
+    return _run_gpu_pipeline(
+        raw_bytes=raw_bytes,
+        filename=file.filename or "upload.mp3",
+        mode=mode,
+        model_size=model_size,
+        language=language,
+        task=task,
+        separate_vocals=separate_vocals.lower() in ("true", "1", "yes"),
+        beam_size=beam_size,
+        word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
+        initial_prompt=initial_prompt,
+    )

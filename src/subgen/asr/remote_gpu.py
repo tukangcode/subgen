@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -23,13 +24,13 @@ def check_remote_gpu(url: str | None = None, token: str | None = None) -> dict[s
     if not base:
         raise RuntimeError("Remote GPU Worker URL is not configured.")
 
-    headers = {"User-Agent": "subgen/0.3"}
+    headers = {"User-Agent": "subgen/0.5"}
     if tok:
         headers["Authorization"] = f"Bearer {tok}"
 
     req = urllib.request.Request(f"{base}/health", headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -44,8 +45,14 @@ def transcribe_remote_gpu(
     url: str | None = None,
     token: str | None = None,
     progress_cb: ProgressFn | None = None,
+    poll_interval_s: float = 2.5,
+    max_wait_s: float = 1200.0,
 ) -> dict[str, Any]:
-    """Offload heavy vocal separation (BS-RoFormer/Demucs) + Whisper large-v3 to a Remote GPU Worker."""
+    """Offload vocal separation + Whisper large-v3 to Remote GPU Worker via async /jobs polling.
+
+    Uses POST /jobs + GET /jobs/{id} so Cloudflare Quick Tunnels (100s limit) NEVER fire HTTP 524!
+    Falls back cleanly to legacy POST /transcribe if talking to an older worker.
+    """
     secrets = load_secrets()
     base = (url or secrets.get("remote_gpu_url") or "").strip().rstrip("/")
     tok = (token if token is not None else secrets.get("remote_gpu_token") or "").strip()
@@ -60,12 +67,13 @@ def transcribe_remote_gpu(
         mp3_bytes = mp3_path.read_bytes()
 
     if progress_cb:
-        progress_cb(60, f"Uploading {len(mp3_bytes)/1024:.0f} KB to Remote GPU Worker ({base})...")
+        progress_cb(58, f"Uploading {len(mp3_bytes)/1024:.0f} KB to Remote GPU Worker ({base})...")
 
     fields = [
         ("mode", cfg.mode),
         ("model_size", cfg.model_size if cfg.model_size not in ("tiny", "base") else "large-v3-turbo"),
         ("language", cfg.language or "auto"),
+        ("task", cfg.task or "transcribe"),
         ("separate_vocals", "true" if (cfg.separate_vocals or cfg.mode == "music") else "false"),
         ("beam_size", str(max(1, cfg.beam_size))),
         ("word_timestamps", "true" if cfg.word_timestamps else "false"),
@@ -75,18 +83,75 @@ def transcribe_remote_gpu(
         fields=fields,
         files=[("file", "audio.mp3", mp3_bytes, "audio/mpeg")],
     )
-    headers = {
-        "Content-Type": content_type,
-        "User-Agent": "subgen/0.3",
-    }
+    auth_headers = {"User-Agent": "subgen/0.5"}
     if tok:
-        headers["Authorization"] = f"Bearer {tok}"
+        auth_headers["Authorization"] = f"Bearer {tok}"
+    post_headers = {**auth_headers, "Content-Type": content_type}
 
-    req = urllib.request.Request(f"{base}/transcribe", data=body, headers=headers, method="POST")
+    # 1. Preferred async submit (immune to Cloudflare 100s HTTP 524 timeout!)
+    submit_req = urllib.request.Request(f"{base}/jobs", data=body, headers=post_headers, method="POST")
+    use_legacy = False
+    job_id = ""
+    try:
+        with urllib.request.urlopen(submit_req, timeout=90) as resp:
+            submitted = json.loads(resp.read().decode("utf-8"))
+            job_id = str(submitted.get("job_id") or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            use_legacy = True
+        else:
+            err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            raise RuntimeError(f"Remote GPU submit failed HTTP {exc.code}: {err_body}") from exc
+
+    if not use_legacy and job_id:
+        if progress_cb:
+            progress_cb(60, f"Remote GPU job {job_id} queued — polling live progress (HTTP 524-safe)...")
+        deadline = time.monotonic() + max_wait_s
+        consecutive_errors = 0
+        last_msg = ""
+        while time.monotonic() < deadline:
+            time.sleep(poll_interval_s)
+            poll_req = urllib.request.Request(f"{base}/jobs/{job_id}", headers=auth_headers, method="GET")
+            try:
+                with urllib.request.urlopen(poll_req, timeout=30) as resp:
+                    status_data = json.loads(resp.read().decode("utf-8"))
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                if consecutive_errors >= 6:
+                    raise RuntimeError(f"Lost connection polling Remote GPU job {job_id}: {exc}") from exc
+                continue
+
+            st = str(status_data.get("status") or "")
+            msg = str(status_data.get("message") or "")
+            gpu_pct = int(status_data.get("progress") or 0)
+            mapped_pct = 60 + int(min(100, max(0, gpu_pct)) * 0.28)
+            if progress_cb and msg and msg != last_msg:
+                last_msg = msg
+                progress_cb(mapped_pct, f"[Remote GPU] {msg}")
+
+            if st == "done":
+                result = status_data.get("result") or {}
+                if progress_cb:
+                    progress_cb(88, f"Received {len(result.get('segments', []))} GPU-transcribed segments!")
+                return result
+            if st == "error":
+                raise RuntimeError(f"Remote GPU worker failed: {status_data.get('error') or msg}")
+
+        raise RuntimeError(f"Remote GPU job {job_id} timed out after {int(max_wait_s)}s.")
+
+    # 2. Fallback for older workers without /jobs
+    req = urllib.request.Request(f"{base}/transcribe", data=body, headers=post_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=600) as resp:
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 524:
+            raise RuntimeError(
+                "Cloudflare HTTP 524 (100s timeout) on legacy /transcribe endpoint! "
+                "Please re-run Cell 1 & Cell 2 in Google Colab to pull the updated v0.5.1 async GPU worker "
+                "(uses /jobs polling so it never times out)."
+            ) from exc
         err_body = exc.read().decode("utf-8", errors="replace")[:400]
         raise RuntimeError(f"Remote GPU transcribe failed HTTP {exc.code}: {err_body}") from exc
 
