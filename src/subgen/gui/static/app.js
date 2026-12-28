@@ -32,6 +32,7 @@ const state = {
   selectedLyric: null,
   pollTimer: null,
   installTimer: null,
+  cachedJobs: [],
   waveform: { duration_s: 0, peaks: [] },
   timelineZoom: 45,
   loopCue: false,
@@ -71,9 +72,14 @@ function switchTab(name) {
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
   if (name === "storage") refreshStorage();
   if (name === "editor") {
-    renderCueTable();
-    loadWaveform();
-    drawTimeline();
+    if (!state.cues.length && state.cachedJobs.length) {
+      loadCachedJob(state.cachedJobs[0].job_id, false);
+    } else {
+      renderCueTable();
+      loadWaveform();
+      drawTimeline();
+      scrollTimelineToCue(state.selectedCueIdx >= 0 ? state.selectedCueIdx : 0);
+    }
   }
 }
 
@@ -161,6 +167,8 @@ async function refreshStatus() {
     $("hwBadge").textContent = `${gpuTxt} • FFmpeg ${hw.ffmpeg_path ? "OK" : "Missing"} • ${asrOk}`;
     if (!$("exportDir").value) $("exportDir").value = data.default_output_dir;
 
+    state.cachedJobs = data.cached_jobs || [];
+
     const nm = $("nearbyMedia");
     nm.innerHTML = "";
     data.nearby_media.forEach((m) => {
@@ -169,19 +177,97 @@ async function refreshStatus() {
       btn.textContent = `${m.name} (${m.size_mb} MB)`;
       btn.onclick = () => {
         setSourceMedia(m.path);
-        toast(`Selected ${m.name}`);
+        const matchJob = state.cachedJobs.find((j) => j.name === m.name);
+        if (matchJob && !state.cues.length) {
+          loadCachedJob(matchJob.job_id, false);
+          toast(`Selected ${m.name} & loaded cached Whisper cues!`);
+        } else {
+          toast(`Selected ${m.name}`);
+        }
       };
       nm.appendChild(btn);
     });
 
-    renderCachedJobs(data.cached_jobs);
-    renderStorageData(hw.storage, data.cached_jobs, hw.installed_backends);
+    renderCachedJobs(state.cachedJobs);
+    populateEditorJobSelect(state.cachedJobs);
+    renderStorageData(hw.storage, state.cachedJobs, hw.installed_backends);
     if (data.secrets) {
       renderSecretsUi(data.secrets);
       annotateBackendDropdown(hw.installed_backends, data.secrets);
     }
+
+    // Hydrate active or latest finished job automatically so Editor is never unexpectedly empty!
+    await hydrateFromServerJob();
   } catch (e) {
+    console.error("refreshStatus failed:", e);
     $("hwBadge").textContent = "Server error";
+  }
+}
+
+function populateEditorJobSelect(jobs) {
+  const sel = $("editorJobSelect");
+  if (!sel) return;
+  const prev = state.jobId || sel.value;
+  sel.innerHTML = '<option value="">Load cached job...</option>';
+  (jobs || []).forEach((j) => {
+    const opt = document.createElement("option");
+    opt.value = j.job_id;
+    opt.textContent = `${j.name} [${j.job_id}]`;
+    sel.appendChild(opt);
+  });
+  if (prev) sel.value = prev;
+}
+
+async function hydrateFromServerJob() {
+  try {
+    const st = await api("/api/job-status");
+    if (st.running) {
+      $("jobStage").textContent = st.stage;
+      $("jobBar").style.width = `${st.progress}%`;
+      $("jobMessage").textContent = st.message;
+      $("jobLogs").textContent = (st.logs || []).join("\n");
+      startPollingJob();
+      return;
+    }
+    if (st.result && Array.isArray(st.result.cues) && st.result.cues.length > 0 && !state.cues.length) {
+      applyPipelineResult(st.result, false);
+      $("jobStage").textContent = st.stage || "done";
+      $("jobBar").style.width = "100%";
+      $("jobMessage").textContent = st.message || `Loaded ${st.result.cues.length} generated cues.`;
+      $("jobLogs").textContent = (st.logs || []).join("\n");
+      return;
+    }
+  } catch (e) {
+    console.error("job-status hydrate error:", e);
+  }
+  // If server restarted fresh, preload latest cached job quietly so Tab 3 always has its Whisper cues
+  if (!state.cues.length && state.cachedJobs.length > 0) {
+    await loadCachedJob(state.cachedJobs[0].job_id, false);
+  }
+}
+
+function applyPipelineResult(res, autoOpenEditor = true) {
+  state.jobId = res.job_id || state.jobId;
+  state.cues = Array.isArray(res.cues) ? res.cues : [];
+  state.selectedCueIdx = state.cues.length ? 0 : -1;
+  state.qa = res.qa || null;
+  if (res.language) $("metaLanguage").value = res.language;
+  if (res.source_path) {
+    setSourceMedia(res.source_path);
+  } else {
+    state.waveform = { duration_s: 0, peaks: [] };
+  }
+  const openBtn = $("btnOpenGeneratedEditor");
+  if (openBtn) {
+    openBtn.style.display = state.cues.length ? "inline-flex" : "none";
+    openBtn.textContent = `Open ${state.cues.length} Cues in Editor →`;
+  }
+  if ($("editorJobSelect") && state.jobId) $("editorJobSelect").value = state.jobId;
+  renderCueTable();
+  loadWaveform();
+  if (autoOpenEditor && state.cues.length > 0) {
+    switchTab("editor");
+    scrollTimelineToCue(0);
   }
 }
 
@@ -238,21 +324,35 @@ function renderCachedJobs(jobs) {
   renderInto($("storageJobs"), true);
 }
 
-async function loadCachedJob(jobId) {
+async function loadCachedJob(jobId, openEditorTab = true) {
+  if (!jobId) return;
   try {
     const data = await api(`/api/job/load?job_id=${encodeURIComponent(jobId)}`);
     state.jobId = jobId;
-    state.cues = data.cues || [];
+    state.cues = Array.isArray(data.cues) ? data.cues : [];
     state.selectedCueIdx = state.cues.length ? 0 : -1;
     state.qa = data.qa || null;
     if (data.media_info && data.media_info.path) {
       setSourceMedia(data.media_info.path);
+    } else {
+      state.waveform = { duration_s: 0, peaks: [] };
+    }
+    if ($("editorJobSelect")) $("editorJobSelect").value = jobId;
+    const openBtn = $("btnOpenGeneratedEditor");
+    if (openBtn && state.cues.length) {
+      openBtn.style.display = "inline-flex";
+      openBtn.textContent = `Open ${state.cues.length} Cues in Editor →`;
     }
     renderCueTable();
-    switchTab("editor");
-    toast(`Loaded ${state.cues.length} cues from job ${jobId}`);
+    loadWaveform();
+    if (openEditorTab) {
+      switchTab("editor");
+      scrollTimelineToCue(0);
+      toast(`Loaded ${state.cues.length} cues from job ${jobId}`);
+    }
   } catch (e) {
-    toast(`Load failed: ${e.message}`);
+    console.error("loadCachedJob failed:", e);
+    if (openEditorTab) toast(`Load failed: ${e.message}`);
   }
 }
 
@@ -320,18 +420,29 @@ function startPollingJob() {
         if (st.error) {
           toast(`Pipeline failed: ${st.error}`);
         } else if (st.result) {
-          state.jobId = st.result.job_id;
-          state.cues = st.result.cues || [];
-          state.qa = st.result.qa || null;
-          if (st.result.language) $("metaLanguage").value = st.result.language;
-          renderCueTable();
+          applyPipelineResult(st.result, true);
           refreshStatus();
-          toast(`Done! ${state.cues.length} cues ready in Manual Editor.`);
+          toast(`Done! ${state.cues.length} cues loaded into Editor & Timeline.`);
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      console.error("poll error:", err);
+    }
   }, 800);
 }
+
+$("btnOpenGeneratedEditor").onclick = () => {
+  switchTab("editor");
+  scrollTimelineToCue(state.selectedCueIdx >= 0 ? state.selectedCueIdx : 0);
+};
+$("editorJobSelect").onchange = (e) => {
+  if (e.target.value) loadCachedJob(e.target.value, true);
+};
+$("btnJumpFirstCue").onclick = () => {
+  if (!state.cues.length) return toast("No cues loaded yet.");
+  selectCue(0, true);
+  scrollTimelineToCue(0);
+};
 
 // TAB 2: LYRICS SEARCH & COMPARE
 $("btnSearchLyrics").onclick = async () => {
@@ -658,6 +769,18 @@ function drawTimeline() {
   const tNow = player.currentTime || 0;
   const blockY = 54;
   const blockH = 78;
+  if (state.cues.length > 0 && state.cues[0].start > 4.0) {
+    const introW = state.cues[0].start * pxPerSec;
+    ctx.fillStyle = "rgba(148, 163, 184, 0.08)";
+    ctx.fillRect(0, blockY, introW, blockH);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "italic 12px Segoe UI, sans-serif";
+    ctx.fillText(
+      `♪ Instrumental / Intro — Cue #1 starts at ${formatReadout(state.cues[0].start)} (click ⏭ Cue #1)`,
+      10,
+      blockY + 42
+    );
+  }
   state.cues.forEach((c, idx) => {
     const x1 = c.start * pxPerSec;
     const x2 = Math.max(x1 + 8, c.end * pxPerSec);
@@ -1275,8 +1398,19 @@ $("btnSaveSettings").onclick = () => {
   toast("Editor settings saved!");
 };
 
+function scrollTimelineToCue(idx) {
+  if (!tlViewport || !state.cues.length) return;
+  const i = Math.max(0, Math.min(state.cues.length - 1, idx));
+  const c = state.cues[i];
+  if (!c) return;
+  const px = c.start * state.timelineZoom;
+  tlViewport.scrollLeft = Math.max(0, px - 80);
+  drawTimeline();
+}
+
 function renderCueTable() {
   $("cueCount").textContent = state.cues.length;
+  if ($("tabCueBadge")) $("tabCueBadge").textContent = String(state.cues.length);
   const tbody = $("cueBody");
   tbody.innerHTML = "";
   const warnByCue = {};
