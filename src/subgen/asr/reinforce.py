@@ -82,6 +82,7 @@ def reinforce_audio_windows(
     qa: dict[str, Any] | None = None,
     reference_lyrics: str = "",
     windows: list[dict[str, Any]] | None = None,
+    model_size: str | None = None,
 ) -> dict[str, Any]:
     """Run targeted online audio reinforcement ONLY on skipped gaps & low-confidence windows."""
     target_windows = windows if windows is not None else find_repair_windows(audio_wav, cues, qa=qa)
@@ -93,7 +94,11 @@ def reinforce_audio_windows(
         }
 
     cfg = SubgenConfig.from_preset(mode, overrides={"language": language, "use_vad": False})
+    if provider == "remote_gpu":
+        cfg.asr_backend = "remote_gpu"
+        cfg.model_size = model_size or "large-v3-turbo"
     repaired_segments: list[dict[str, Any]] = []
+    repaired_windows = []
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -111,6 +116,7 @@ def reinforce_audio_windows(
             else:
                 raise ValueError(f"Unsupported audio reinforcement provider: {provider}")
 
+            before = len(repaired_segments)
             for seg in res.get("segments", []):
                 abs_s = round(w_start + float(seg["start"]), 3)
                 abs_e = round(min(w_end + 0.5, w_start + float(seg["end"])), 3)
@@ -134,10 +140,19 @@ def reinforce_audio_windows(
                     }
                 )
 
+            if len(repaired_segments) > before:
+                repaired_windows.append(win)
+
+    if not repaired_windows:
+        return {
+            "provider": provider, "repaired_windows": 0, "windows": [], "new_segments": 0,
+            "cues": cues, "message": "No usable replacement audio segments. Original cues kept.",
+        }
+
     # Keep local cues that fall OUTSIDE repaired windows, then splice in repaired cues
     def _overlaps_repaired(c: dict[str, Any]) -> bool:
         mid = (float(c["start"]) + float(c["end"])) / 2.0
-        return any(float(w["start"]) <= mid <= float(w["end"]) for w in target_windows)
+        return any(float(w["start"]) <= mid <= float(w["end"]) for w in repaired_windows)
 
     kept_local = [c for c in cues if not _overlaps_repaired(c)]
     combined = kept_local + repaired_segments
@@ -151,6 +166,7 @@ def reinforce_audio_windows(
             final_cues[-1]["end"] = round(max(final_cues[-1]["start"] + 0.2, s - 0.04), 3)
         final_cues.append(
             {
+                **c,
                 "index": idx,
                 "start": s,
                 "end": e,
@@ -161,11 +177,11 @@ def reinforce_audio_windows(
 
     return {
         "provider": provider,
-        "repaired_windows": len(target_windows),
-        "windows": target_windows,
+        "repaired_windows": len(repaired_windows),
+        "windows": repaired_windows,
         "new_segments": len(repaired_segments),
         "cues": final_cues,
-        "message": f"Repaired {len(target_windows)} window(s) via {provider} -> {len(final_cues)} total cues.",
+        "message": f"Repaired {len(repaired_windows)} window(s) via {provider} -> {len(final_cues)} total cues.",
     }
 
 

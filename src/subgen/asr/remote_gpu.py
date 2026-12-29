@@ -62,6 +62,7 @@ def transcribe_remote_gpu(
             "or worker/start_runpod.sh on RunPod, then paste the URL in Tab 5."
         )
 
+    cfg.validate_asr()
     with tempfile.TemporaryDirectory() as tmp:
         mp3_path = compress_audio_for_upload(audio_wav, Path(tmp) / "upload.mp3", bitrate="96k")
         mp3_bytes = mp3_path.read_bytes()
@@ -71,11 +72,18 @@ def transcribe_remote_gpu(
 
     fields = [
         ("mode", cfg.mode),
-        ("model_size", cfg.model_size if cfg.model_size not in ("tiny", "base") else "large-v3-turbo"),
+        ("model_size", cfg.model_size),
         ("language", cfg.language or "auto"),
         ("task", cfg.task or "transcribe"),
         ("separate_vocals", "true" if cfg.separate_vocals else "false"),
         ("beam_size", str(max(1, cfg.beam_size))),
+        ("best_of", str(max(1, cfg.best_of))),
+        ("use_vad", str(cfg.use_vad).lower()),
+        ("vocal_chunking", str(cfg.vocal_chunking).lower()),
+        ("vad_threshold", str(cfg.vad_threshold)),
+        ("vad_min_speech_ms", str(cfg.vad_min_speech_ms)),
+        ("vad_min_silence_ms", str(cfg.vad_min_silence_ms)),
+        ("vad_pad_ms", str(cfg.vad_pad_ms)),
         ("word_timestamps", "true" if cfg.word_timestamps else "false"),
         ("initial_prompt", cfg.initial_prompt or ""),
     ]
@@ -115,7 +123,21 @@ def transcribe_remote_gpu(
                 "Make sure Colab Cell 2 is still running and paste the latest trycloudflare.com URL in Tab 5."
             ) from exc
 
-    if not use_legacy and job_id:
+    def received(result: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
+            raise RuntimeError("Invalid Remote GPU result: missing segments.")
+        if progress_cb:
+            if result.get("vad_retried"):
+                progress_cb(88, "Sparse VAD triggered a second pass without VAD.")
+            if cfg.separate_vocals and result.get("separated_on_gpu") is False:
+                progress_cb(88, "Worker used the original mix. Check the installed separator.")
+            device = result.get("device", "unknown device")
+            progress_cb(88, f"Received {len(result['segments'])} segments from worker ({device}).")
+        return result
+
+    if not use_legacy:
+        if not job_id:
+            raise RuntimeError("Remote GPU accepted the upload but returned no job_id.")
         if progress_cb:
             progress_cb(60, f"Remote GPU job {job_id} queued — polling live progress (HTTP 524-safe)...")
         deadline = time.monotonic() + max_wait_s
@@ -128,13 +150,17 @@ def transcribe_remote_gpu(
                 with urllib.request.urlopen(poll_req, timeout=30) as resp:
                     status_data = json.loads(resp.read().decode("utf-8"))
                 consecutive_errors = 0
-            except Exception as exc:
+            except (OSError, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 404):
+                    raise RuntimeError(f"Remote GPU job {job_id} unavailable (HTTP {exc.code}). Check worker and token.") from exc
                 consecutive_errors += 1
                 if consecutive_errors >= 6:
                     raise RuntimeError(f"Lost connection polling Remote GPU job {job_id}: {exc}") from exc
                 continue
 
             st = str(status_data.get("status") or "")
+            if st not in {"queued", "running", "done", "error"}:
+                raise RuntimeError(f"Unexpected Remote GPU job status: {st!r}")
             msg = str(status_data.get("message") or "")
             gpu_pct = int(status_data.get("progress") or 0)
             mapped_pct = 60 + int(min(100, max(0, gpu_pct)) * 0.28)
@@ -143,10 +169,7 @@ def transcribe_remote_gpu(
                 progress_cb(mapped_pct, f"[Remote GPU] {msg}")
 
             if st == "done":
-                result = status_data.get("result") or {}
-                if progress_cb:
-                    progress_cb(88, f"Received {len(result.get('segments', []))} GPU-transcribed segments!")
-                return result
+                return received(status_data.get("result") or {})
             if st == "error":
                 raise RuntimeError(f"Remote GPU worker failed: {status_data.get('error') or msg}")
 
@@ -161,12 +184,9 @@ def transcribe_remote_gpu(
         if exc.code == 524:
             raise RuntimeError(
                 "Cloudflare HTTP 524 (100s timeout) on legacy /transcribe endpoint! "
-                "Please re-run Cell 1 & Cell 2 in Google Colab to pull the updated v0.5.1 async GPU worker "
-                "(uses /jobs polling so it never times out)."
+                "Re-run both cells in the updated notebook to use async /jobs polling."
             ) from exc
         err_body = exc.read().decode("utf-8", errors="replace")[:400]
         raise RuntimeError(f"Remote GPU transcribe failed HTTP {exc.code}: {err_body}") from exc
 
-    if progress_cb:
-        progress_cb(88, f"Received {len(result.get('segments', []))} GPU-transcribed segments!")
-    return result
+    return received(result)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import json
 import shutil
 import stat
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "subgen"
 DIST = ROOT / "dist"
-VERSION = "0.5.4"
+VERSION = "0.5.5"
 
 COMMON_FILES = [
     "pyproject.toml",
@@ -37,6 +38,31 @@ TERMUX_FILES = [
     "termux/clean_cache.sh",
     "termux/TERMUX_GUIDE.md",
 ]
+
+
+def worker_notebook_bytes() -> bytes:
+    """Ship the exact worker from this checkout, including in pre-release builds."""
+    worker = ROOT / "worker"
+    notebook = json.loads((worker / "Subgen_GPU_Worker.ipynb").read_text(encoding="utf-8"))
+    code = (worker / "subgen_gpu_worker.py").read_text(encoding="utf-8")
+    cell = notebook["cells"][1]
+    source = "".join(cell["source"])
+    marker = "# BEGIN WORKER SOURCE\n"
+    start = source.index(marker) + len(marker)
+    end = source.index("# END WORKER SOURCE", start)
+    # Preserve line breaks so the worker remains readable and inspectable in Colab.
+    if "'''" in code:
+        raise ValueError("Worker source contains a triple-quote conflict")
+    source = source[:start] + "worker_source = r'''" + code + "'''\n" + source[end:]
+    compile(source, "<worker setup>", "exec")
+    cell["source"] = source.splitlines(keepends=True)
+    return (json.dumps(notebook, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _bundle_bytes(path: Path) -> bytes:
+    if path.name == "Subgen_GPU_Worker.ipynb":
+        return worker_notebook_bytes()
+    return path.read_bytes()
 
 
 def _iter_tree(base: Path) -> list[Path]:
@@ -75,13 +101,17 @@ def build_wheel() -> Path:
             "Requires-Python: >=3.10",
             "Requires-Dist: pyyaml>=6.0",
             "Provides-Extra: asr",
-            'Requires-Dist: faster-whisper>=1.0.3; extra == "asr"',
+            'Requires-Dist: faster-whisper>=1.1.1; extra == "asr"',
             "Provides-Extra: music",
             'Requires-Dist: demucs>=4.0.1; extra == "music"',
             "Provides-Extra: align",
             'Requires-Dist: stable-ts>=2.17; extra == "align"',
             "Provides-Extra: dev",
             'Requires-Dist: pytest>=8.0; extra == "dev"',
+            'Requires-Dist: numpy>=1.24; extra == "dev"',
+            'Requires-Dist: fastapi>=0.110; extra == "dev"',
+            'Requires-Dist: python-multipart>=0.0.9; extra == "dev"',
+            'Requires-Dist: httpx>=0.27; extra == "dev"',
             "",
         ]
     ).encode("utf-8")
@@ -102,6 +132,12 @@ def build_wheel() -> Path:
         for file_path in _iter_tree(SRC_PKG):
             arc = file_path.relative_to(ROOT / "src").as_posix()
             raw = file_path.read_bytes()
+            zf.writestr(arc, raw)
+            records.append((arc, _wheel_hash(raw), len(raw)))
+
+        for preset in sorted((ROOT / "configs").glob("*.yaml")):
+            arc = f"subgen/configs/{preset.name}"
+            raw = preset.read_bytes()
             zf.writestr(arc, raw)
             records.append((arc, _wheel_hash(raw), len(raw)))
 
@@ -136,7 +172,7 @@ def build_sdist() -> Path:
 
         for p in files:
             rel_posix = p.relative_to(ROOT).as_posix()
-            raw = p.read_bytes()
+            raw = _bundle_bytes(p)
             if p.suffix == ".sh":
                 raw = raw.replace(b"\r\n", b"\n")
             info = tarfile.TarInfo(name=f"{prefix}/{rel_posix}")
@@ -161,7 +197,7 @@ def build_windows_portable_zip() -> Path:
                 files.extend(_iter_tree(d))
         for p in files:
             rel_posix = p.relative_to(ROOT).as_posix()
-            zf.write(p, f"{prefix}/{rel_posix}")
+            zf.writestr(f"{prefix}/{rel_posix}", _bundle_bytes(p))
     return zip_path
 
 
@@ -181,7 +217,7 @@ def build_termux_portable_tarball() -> Path:
 
         for p in files:
             rel_posix = p.relative_to(ROOT).as_posix()
-            raw = p.read_bytes()
+            raw = _bundle_bytes(p)
             if p.suffix == ".sh":
                 raw = raw.replace(b"\r\n", b"\n")
             info = tarfile.TarInfo(name=f"{prefix}/{rel_posix}")
@@ -196,7 +232,10 @@ def main() -> int:
         shutil.rmtree(DIST)
     DIST.mkdir(parents=True, exist_ok=True)
 
+    notebook = DIST / "Subgen_GPU_Worker.ipynb"
+    notebook.write_bytes(worker_notebook_bytes())
     artifacts = [
+        notebook,
         build_wheel(),
         build_sdist(),
         build_windows_portable_zip(),

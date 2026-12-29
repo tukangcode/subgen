@@ -39,12 +39,16 @@ def _wrap_cjk(text: str, max_cpl: int, max_lines: int) -> str:
     rest = clean
     while len(rest) > limit and len(lines) + 1 < max_lines:
         cut = -1
-        for i in range(min(limit, len(rest) - 1), max(4, limit // 2), -1):
+        # Keep short final lines balanced and avoid moving punctuation onto its own line.
+        ideal = min(limit, (len(rest) + 1) // 2)
+        for i in range(ideal - 1, max(3, ideal // 2), -1):
             if rest[i] in _CJK_BREAK_CHARS:
                 cut = i + 1
                 break
         if cut <= 0:
-            cut = limit
+            cut = ideal
+        while cut < len(rest) and rest[cut] in "。、！？；，」』）】":
+            cut += 1
         lines.append(rest[:cut].strip())
         rest = rest[cut:].strip()
     if rest:
@@ -78,8 +82,15 @@ def build_cues(segments: list[dict[str, Any]], cfg: SubgenConfig) -> list[Cue]:
 
     for seg in segments:
         words = seg.get("words") or []
+        text = str(seg.get("text", "")).strip()
+        if words and _CJK_RE.search(text):
+            # Some engines return only a subset of word timings or split UTF-8 tokens.
+            # In that case preserve the complete Japanese text at segment granularity.
+            joined = "".join(w["word"] for w in words).strip()
+            if joined != text:
+                compact = [{**w, "word": w["word"].strip()} for w in words]
+                words = compact if "".join(w["word"] for w in compact) == text else []
         if not words:
-            text = str(seg.get("text", "")).strip()
             if not text:
                 continue
             raw_cues.append(
@@ -105,8 +116,10 @@ def build_cues(segments: list[dict[str, Any]], cfg: SubgenConfig) -> list[Cue]:
                 next_gap = float(words[i + 1]["start"]) - float(w["end"])
 
             hit_punct = w["word"].rstrip().endswith((".", "?", "!", "。", "？", "！"))
+            phrase_end = w["word"].rstrip().endswith(("、", "，", "；"))
             hit_break = (
-                len(cur_text) >= eff_limit
+                (phrase_end and (cur_dur >= cfg.max_duration_s * 0.55 or len(cur_text) >= eff_limit * 0.55))
+                or len(cur_text) >= eff_limit
                 or cur_dur >= cfg.max_duration_s
                 or next_gap >= cfg.max_pause_break_s
                 or (hit_punct and cur_dur >= cfg.min_duration_s)

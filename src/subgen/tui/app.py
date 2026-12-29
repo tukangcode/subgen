@@ -102,6 +102,8 @@ class SubgenTUI:
         self.vocal_chunking: bool = False
         self.asr_backend: str = "auto"
         self.language: str = "auto"
+        self.task = "transcribe"
+        self.use_vad = True
         self.separator: str = "none"
         self.initial_prompt: str = ""
         self.cues: list[dict[str, Any]] = []
@@ -195,8 +197,8 @@ class SubgenTUI:
             print(f"  {BOLD}b.{RESET} Preset (fast/speech/music)   : {self.mode}")
             print(f"  {BOLD}c.{RESET} Whisper model size           : {self.model_size}")
             print(f"  {BOLD}d.{RESET} Whisper speed profile        : {self.speed_profile} (beam={self.beam_size}, word_ts={self.word_timestamps})")
-            print(f"  {BOLD}e.{RESET} Language                     : {self.language}")
-            print(f"  {BOLD}f.{RESET} Vocal separator & chunking   : {self.separator} (chunked={self.vocal_chunking})")
+            print(f"  {BOLD}e.{RESET} Language and task            : {self.language} / {self.task}")
+            print(f"  {BOLD}f.{RESET} Vocal separator & chunking   : {self.separator} (chunked={self.vocal_chunking}, VAD={self.use_vad})")
             print(f"  {BOLD}g.{RESET} ASR backend                  : {self.asr_backend} (auto/faster_whisper/whisper_cpp/gemini/groq/remote_gpu)")
             print(f"  {BOLD}h.{RESET} Whisper initial prompt       : {(self.initial_prompt[:45] + '...') if len(self.initial_prompt) > 45 else (self.initial_prompt or '(none)')}")
             print(f"  {BOLD}{GREEN}r.{RESET} RUN PIPELINE NOW (cached stages reused)")
@@ -223,6 +225,8 @@ class SubgenTUI:
                 m = _ask("Preset (fast / speech / music)", self.mode).lower()
                 if m in ("fast", "speech", "music"):
                     self.mode = m
+                    self.use_vad = m != "music"
+                    self.vocal_chunking = m == "music"
                     if m == "fast":
                         self.model_size = "tiny"
                         self.speed_profile = "ultra_fast"
@@ -235,17 +239,15 @@ class SubgenTUI:
                         self.beam_size = 1
                         self.word_timestamps = True
                         self.separator = "mdx_onnx"
-                        self.vocal_chunking = True
                     else:
                         self.model_size = "base"
                         self.speed_profile = "fast"
                         self.beam_size = 1
                         self.word_timestamps = True
                         self.separator = "none"
-                        self.vocal_chunking = False
             elif ch == "c":
                 self.model_size = _ask(
-                    "Model (tiny / tiny.en / base / base.en / distil-small.en / small / medium / large-v3-turbo)",
+                    "Model (tiny / tiny.en / base / base.en / distil-small.en / small / medium / large-v3 / large-v3-turbo)",
                     self.model_size,
                 )
             elif ch == "d":
@@ -269,10 +271,14 @@ class SubgenTUI:
                 self.word_timestamps = wt.startswith("y")
             elif ch == "e":
                 self.language = _ask("Language (auto, en, id, ja, ru, zh, ko, ...)", self.language)
+                task = _ask("Whisper task (transcribe / translate to English)", self.task).lower()
+                if task in ("transcribe", "translate"):
+                    self.task = task
             elif ch == "f":
                 self.separator = _ask("Separator (none / ffmpeg_bandpass / mdx_onnx / demucs)", self.separator)
                 vc = _ask("Enable vocal-energy chunking for long songs? (y/n)", "y" if self.vocal_chunking else "n").lower()
                 self.vocal_chunking = vc.startswith("y")
+                self.use_vad = _ask("Speech VAD? (y/n)", "y" if self.use_vad else "n").lower().startswith("y")
             elif ch == "g":
                 bk = _ask("ASR backend (auto / faster_whisper / whisper_cpp / gemini / groq / remote_gpu)", self.asr_backend).lower()
                 if bk in ("auto", "faster_whisper", "whisper_cpp", "gemini", "groq", "remote_gpu"):
@@ -297,6 +303,8 @@ class SubgenTUI:
                 "vocal_chunking": self.vocal_chunking,
                 "asr_backend": self.asr_backend,
                 "language": self.language,
+                "task": self.task,
+                "use_vad": self.use_vad,
                 "separator": self.separator,
                 "separate_vocals": self.separator != "none",
                 "initial_prompt": self.initial_prompt or None,
@@ -576,7 +584,7 @@ class SubgenTUI:
                     self.cues,
                     target_lang=to_lang,
                     provider=prov,
-                    source_lang=self.language,
+                    source_lang=self.metadata.language if self.metadata.language != "und" else self.language,
                     style=style,
                     include_romanization=rom,
                     title=self.metadata.title,
@@ -628,7 +636,8 @@ class SubgenTUI:
                 else:
                     prov = _ask("Audio repair provider (gemini / groq / remote_gpu)", "gemini").lower()
                     res = reinforce_audio_windows(
-                        audio_wav, self.cues, provider=prov, mode=self.mode, language=self.language, qa=self.qa, reference_lyrics=self.reference_lyrics
+                        audio_wav, self.cues, provider=prov, mode=self.mode, language=self.language,
+                        qa=self.qa, reference_lyrics=self.reference_lyrics, model_size=self.model_size,
                     )
                     if res["repaired_windows"] > 0:
                         self._push_undo()
@@ -814,6 +823,7 @@ class SubgenTUI:
             job = jobs[int(val) - 1]
             cache = StageCache(CACHE_DIR, job["job_id"])
             self.job_id = job["job_id"]
+            self.metadata.language = cache.read_json("cue_language.json") if cache.exists("cue_language.json") else "und"
             if job["source_path"]:
                 self.source_path = job["source_path"]
                 self.metadata.title = Path(self.source_path).stem

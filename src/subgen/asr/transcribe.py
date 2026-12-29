@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import urllib.request
 import wave
 from collections.abc import Callable
@@ -26,6 +27,7 @@ _GGML_URLS = {
     "small": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
     "small.en": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin",
     "medium": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium.bin",
+    "large-v3": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin",
     "large-v3-turbo": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
 }
 
@@ -56,12 +58,19 @@ def _load_wav_float32_16k(audio_wav: Path):
 
 def _ensure_ggml_model(model_size: str) -> Path:
     WHISPER_CPP_DIR.mkdir(parents=True, exist_ok=True)
-    key = model_size if model_size in _GGML_URLS else "base"
-    url = _GGML_URLS[key]
+    if model_size not in _GGML_URLS:
+        raise ValueError(f"Unsupported whisper.cpp model '{model_size}'. Choose one of: {', '.join(_GGML_URLS)}.")
+    url = _GGML_URLS[model_size]
     filename = url.rsplit("/", 1)[-1]
     dest = WHISPER_CPP_DIR / filename
     if not dest.exists() or dest.stat().st_size < 1024 * 1024:
-        urllib.request.urlretrieve(url, dest)
+        # A failed download must never look like a cached model on the next run.
+        with tempfile.TemporaryDirectory(dir=WHISPER_CPP_DIR) as tmp:
+            partial = Path(tmp) / filename
+            urllib.request.urlretrieve(url, partial)
+            if partial.stat().st_size < 1024 * 1024:
+                raise RuntimeError(f"Incomplete whisper.cpp model download: {filename}")
+            partial.replace(dest)
     return dest
 
 
@@ -107,6 +116,7 @@ def _transcribe_whisper_cpp(
 
     if progress_cb:
         progress_cb(65, f"Running whisper-cli ({cfg.model_size}, {cfg.speed_profile}, beam={cfg.beam_size})...")
+    json_out.unlink(missing_ok=True)
     subprocess.run(cmd, check=True)
     if not json_out.exists():
         raise RuntimeError(f"whisper-cli finished without producing {json_out}")
@@ -246,6 +256,7 @@ def transcribe_audio(
     progress_cb: TranscribeProgress | None = None,
 ) -> dict[str, Any]:
     """Route transcription across local (faster-whisper / whisper.cpp) and online/remote backends."""
+    cfg.validate_asr()
     if cfg.asr_backend == "groq":
         return transcribe_groq(audio_wav, cfg, progress_cb=progress_cb)
     if cfg.asr_backend == "gemini":
@@ -299,9 +310,31 @@ def transcribe_audio(
     audio_array = _load_wav_float32_16k(audio_wav)
     total_audio_s = len(audio_array) / 16000.0
 
+    def decode_with_vad(samples, offset=0.0, report=None):
+        segments, info = _decode_array_single(
+            model, samples, cfg, language, use_vad_flag=cfg.use_vad, time_offset_s=offset, progress_cb=report
+        )
+        if not cfg.use_vad or not len(samples):
+            return segments, info
+
+        def coverage(items):
+            return sum(max(0.0, s["end"] - s["start"]) for s in items if s["text"])
+
+        spoken = coverage(segments)
+        duration = len(samples) / 16000.0
+        if (not spoken or (duration > 15 and spoken < 4)) and float(abs(samples).max()) > 0.01:
+            if progress_cb:
+                progress_cb(58 + int(offset / total_audio_s * 30), f"VAD kept {spoken:.1f}s, retrying without VAD...")
+            retry, retry_info = _decode_array_single(
+                model, samples, cfg, language, use_vad_flag=False, time_offset_s=offset, progress_cb=report
+            )
+            if coverage(retry) > spoken:
+                return retry, retry_info
+        return segments, info
+
     # Vocal-energy chunking (<=28.5s native Whisper windows) prevents skipped verses & loop collapse!
-    if cfg.vocal_chunking and total_audio_s > 30.0:
-        chunks = detect_vocal_chunks(audio_wav, target_chunk_s=22.0, max_chunk_s=28.0, overlap_s=0.6)
+    if cfg.vocal_chunking and total_audio_s > 28.0:
+        chunks = detect_vocal_chunks(audio_wav, target_chunk_s=22.0, max_chunk_s=28.0, overlap_s=0.0)
         if len(chunks) > 1:
             all_segs: list[dict[str, Any]] = []
             detected_lang = cfg.language
@@ -318,9 +351,7 @@ def transcribe_audio(
                 chunk_arr = audio_array[s_idx:e_idx]
                 if len(chunk_arr) < 1600:
                     continue
-                c_segs, c_info = _decode_array_single(
-                    model, chunk_arr, cfg, language, use_vad_flag=False, time_offset_s=c_start
-                )
+                c_segs, c_info = decode_with_vad(chunk_arr, c_start)
 
                 # Automatic per-chunk loop recovery: if a chunk hit a repetition loop, retry with stronger penalty & beam!
                 hit_loop = any(float(s.get("compression_ratio", 1.0)) > 2.4 for s in c_segs)
@@ -346,13 +377,14 @@ def transcribe_audio(
                     if retry_segs and retry_max_cr < orig_max_cr:
                         c_segs, c_info = retry_segs, retry_info
 
-                if idx == 1 and getattr(c_info, "language", None):
+                if not all_segs and getattr(c_info, "language", None):
                     detected_lang = c_info.language
                     lang_prob = round(float(c_info.language_probability), 3)
-                # Trim overlap duplicates from previous chunk
+                # No overlap between windows. Clip decoder padding instead of dropping the next line.
                 for seg in c_segs:
-                    if all_segs and seg["start"] < all_segs[-1]["end"] - 0.35:
-                        continue
+                    for item in [seg, *seg["words"]]:
+                        item["start"] = min(item["start"], c_end)
+                        item["end"] = min(item["end"], c_end)
                     all_segs.append(seg)
 
             for i, seg in enumerate(all_segs, start=1):
@@ -369,25 +401,7 @@ def transcribe_audio(
                 "segments": all_segs,
             }
 
-    segments, info = _decode_array_single(
-        model, audio_array, cfg, language, use_vad_flag=cfg.use_vad, progress_cb=progress_cb
-    )
-
-    # Smart fallback: Silero VAD often rejects singing/music or keeps only 1-2s of noise
-    spoken_s = sum(max(0.0, float(s["end"]) - float(s["start"])) for s in segments)
-    vad_too_sparse = (not segments) or (total_audio_s > 20.0 and len(segments) <= 2 and spoken_s < 4.0)
-    if cfg.use_vad and vad_too_sparse and total_audio_s > 3.0 and float(abs(audio_array).max()) > 0.01:
-        if progress_cb:
-            progress_cb(
-                60,
-                f"VAD kept almost no audio ({spoken_s:.1f}s / {total_audio_s:.0f}s — likely music/singing) — retrying without VAD...",
-            )
-        retry_segs, retry_info = _decode_array_single(
-            model, audio_array, cfg, language, use_vad_flag=False, progress_cb=progress_cb
-        )
-        if len(retry_segs) > len(segments):
-            segments, info = retry_segs, retry_info
-
+    segments, info = decode_with_vad(audio_array, report=progress_cb)
     return {
         "language": info.language,
         "language_probability": round(float(info.language_probability), 3),

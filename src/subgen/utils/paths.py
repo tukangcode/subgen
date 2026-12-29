@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -187,12 +187,13 @@ def to_portable_rel(path: Path, base: Path) -> str:
 def from_portable_rel(stored: str, base: Path) -> Path:
     """Resolve stored relative or legacy absolute path cleanly even if USB drive letter changed."""
     p = Path(stored)
-    if not p.is_absolute():
+    windows_path = PureWindowsPath(stored)
+    if not p.is_absolute() and not windows_path.is_absolute():
         return (base / p).resolve()
     if p.exists():
         return p
-    # Fallback: recover relative suffix after '_runtime/cache/<job_id>/' if drive letter changed
-    parts = p.parts
+    # Parse old Windows cache entries even on a Linux or Termux host.
+    parts = windows_path.parts if windows_path.is_absolute() else p.parts
     if base.name in parts:
         idx = parts.index(base.name)
         cand = base.joinpath(*parts[idx + 1 :])

@@ -8,8 +8,9 @@ from pathlib import Path
 from subgen.asr.reinforce import find_repair_windows, reinforce_audio_windows, reinforce_text_polish
 from subgen.asr.remote_gpu import check_remote_gpu
 from subgen.config import SubgenConfig
+from subgen.export.metadata import ReleaseMetadata
 from subgen.lyrics.online import search_lrclib
-from subgen.pipeline import run_pipeline, run_post_and_export
+from subgen.pipeline import cues_from_dicts, export_cues, run_pipeline, run_post_and_export
 from subgen.translate.translator import translate_cues
 from subgen.utils.cache import StageCache, clean_all_cache, clean_job_cache, clean_models_and_pip, list_cached_jobs
 from subgen.utils.hardware import detect_hardware
@@ -43,8 +44,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "speed_profile": args.speed,
         "beam_size": args.beam_size,
         "word_timestamps": False if args.no_word_timestamps else None,
-        "use_vad": False if args.no_vad else None,
-        "vocal_chunking": True if args.chunked else None,
+        "use_vad": args.vad,
+        "vocal_chunking": args.chunked,
         "asr_backend": args.backend,
         "compute_type": args.compute_type,
         "formats": [x.strip() for x in args.formats.split(",") if x.strip()] if args.formats else None,
@@ -78,11 +79,20 @@ def _cmd_reexport(args: argparse.Namespace) -> int:
         },
     )
     cache = StageCache(Path(cfg.cache_dir), args.job_id)
+    if args.track:
+        if not cache.exists("edited_cues.json"):
+            print(f"No edited_cues.json found for job_id={args.job_id}", file=sys.stderr)
+            return 1
+        cues = cues_from_dicts(cache.read_json("edited_cues.json"))
+        metadata = ReleaseMetadata(export_track=args.track)
+        outputs = export_cues(cues, Path(args.out), args.stem or args.job_id, cfg.formats, metadata=metadata)
+        print(json.dumps({"cues_count": len(cues), "outputs": [str(p) for p in outputs]}, ensure_ascii=False))
+        return 0
     if not cache.exists("transcript_raw.json"):
         print(f"No cached transcript_raw.json found for job_id={args.job_id}", file=sys.stderr)
         return 1
     transcript = cache.read_json("transcript_raw.json")
-    result = run_post_and_export(transcript, cfg, Path(args.out), args.stem or args.job_id, cache=cache)
+    result = run_post_and_export(transcript, cfg, Path(args.out), args.stem or args.job_id)
     summary = {k: v for k, v in result.items() if k != "cues"}
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
@@ -160,6 +170,8 @@ def _cmd_translate(args: argparse.Namespace) -> int:
         print(f"No edited_cues.json found for job_id={args.job_id}", file=sys.stderr)
         return 1
     cues = cache.read_json("edited_cues.json")
+    if args.source_lang == "auto" and cache.exists("cue_language.json"):
+        args.source_lang = cache.read_json("cue_language.json")
     res = translate_cues(
         cues=cues,
         target_lang=args.to,
@@ -196,12 +208,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="Run subtitle generation pipeline on a video or audio file")
     run.add_argument("input", help="Path to video or audio file")
     run.add_argument("--mode", choices=["fast", "speech", "music"], default="speech")
-    run.add_argument("--model", default=None, help="Whisper model (tiny, tiny.en, base, base.en, distil-small.en, small, medium, large-v3-turbo)")
+    run.add_argument("--model", default=None, help="Whisper model (tiny, tiny.en, base, base.en, distil-small.en, small, medium, large-v3, large-v3-turbo)")
     run.add_argument("--speed", choices=["ultra_fast", "fast", "accurate"], default=None, help="Whisper speed profile")
     run.add_argument("--beam-size", type=int, default=None, help="Decoder beam size (1=greedy fastest, 5=accurate)")
     run.add_argument("--no-word-timestamps", action="store_true", help="Skip word DTW alignment for ~2x faster CPU speed")
-    run.add_argument("--no-vad", action="store_true", help="Disable Silero VAD filter (recommended for loud music/singing)")
-    run.add_argument("--chunked", action="store_true", help="Split long songs on RMS valleys so verses are never skipped")
+    run.add_argument("--vad", action=argparse.BooleanOptionalAction, default=None, help="Override preset VAD (off for music)")
+    run.add_argument("--chunked", action=argparse.BooleanOptionalAction, default=None, help="Split long songs on RMS valleys")
     run.add_argument("--backend", choices=["auto", "faster_whisper", "whisper_cpp", "gemini", "groq", "remote_gpu"], default=None)
     run.add_argument("--compute-type", choices=["int8", "float16", "float32"], default=None)
     run.add_argument("--lang", default=None, help="Language code (auto, en, ja, ru, id, es, zh, ...)")
@@ -223,6 +235,8 @@ def build_parser() -> argparse.ArgumentParser:
     reexp.add_argument("--formats", default="srt,vtt,json")
     reexp.add_argument("--out", default=".")
     reexp.add_argument("--stem", default=None)
+    reexp.add_argument("--track", choices=["original", "translation", "bilingual", "trilingual"],
+                       help="Export saved edits and translations instead of re-segmenting raw ASR")
     reexp.add_argument("--max-cpl", type=int, default=None)
     reexp.add_argument("--max-cps", type=float, default=None)
     reexp.add_argument("--cache-dir", default=str(CACHE_DIR))

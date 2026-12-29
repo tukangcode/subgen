@@ -23,6 +23,7 @@ function loadEditorSettings() {
 
 const state = {
   jobId: "",
+  translationId: "",
   sourcePath: "",
   mode: "speech",
   cues: [],
@@ -93,6 +94,7 @@ function pushUndo() {
 function setSourceMedia(filePath) {
   state.sourcePath = filePath;
   $("inputPath").value = filePath;
+  updateAsrHint();
   if (!filePath) return;
   const base = filePath.split(/[\\/]/).pop() || "";
   const stem = base.replace(/\.[^.]+$/, "");
@@ -130,6 +132,7 @@ $("speedProfile").addEventListener("change", (e) => applySpeedUi(e.target.value)
 document.querySelectorAll('input[name="mode"]').forEach((r) => {
   r.addEventListener("change", () => {
     state.mode = r.value;
+    const previousModel = $("modelSize").value;
     if (r.value === "fast") {
       $("modelSize").value = "tiny";
       $("separator").value = "none";
@@ -155,15 +158,56 @@ document.querySelectorAll('input[name="mode"]').forEach((r) => {
       $("maxCps").value = "18";
       applySpeedUi("fast");
     }
+    if ($("asrBackend").value === "remote_gpu") $("modelSize").value = previousModel;
+    updateAsrHint();
   });
 });
+
+function updateAsrHint() {
+  const backend = $("asrBackend").value;
+  const model = $("modelSize").value;
+  const lang = $("language").value;
+  const translate = $("whisperTask").value === "translate";
+  const cloud = ["groq", "gemini"].includes(backend);
+  const hints = [];
+  let error = "";
+  if (cloud) {
+    hints.push("The API model is configured in Tab 5.");
+    if (translate) error = "Select Transcribe for this API and use AI Translation in Tab 3.";
+  } else if (model.endsWith(".en") && (translate || !["en", "auto"].includes(lang))) {
+    error = "This model is English-only. Choose a multilingual model such as small or large-v3.";
+  } else if (translate && model.endsWith("turbo")) {
+    error = "Turbo cannot translate to English. Choose medium or large-v3.";
+  } else if (backend === "whisper_cpp" && model.startsWith("distil-")) {
+    error = "This distilled model is unavailable in whisper.cpp. Select small or medium.";
+  }
+  if (lang === "ja") hints.push("For Japanese + Romaji + Indonesian, choose Transcribe here and AI Translation in Tab 3.");
+  if (backend === "remote_gpu") {
+    hints.push("The worker uses the selected model and chooses GPU fp16 or CPU int8. Enable vocal isolation to use its configured separator.");
+  } else if (backend === "whisper_cpp") {
+    hints.push("VAD and vocal chunk settings apply to faster-whisper and the Remote GPU Worker.");
+  }
+  if (state.mode !== "music" && /\.(mp3|flac|m4a|ogg|opus)$|(?:^|[ _.-])(mv|lyrics?|official music video)(?:[ _.-]|$)|『/i.test($("inputPath").value)) {
+    hints.push("Song or music video? Music / Vocals turns off speech VAD and enables vocal chunks.");
+  }
+  $("modelSize").disabled = cloud;
+  $("computeType").disabled = cloud || ["remote_gpu", "whisper_cpp"].includes(backend);
+  $("asrHint").textContent = [error, ...hints].filter(Boolean).join(" ");
+  $("asrHint").classList.toggle("invalid", !!error);
+  $("btnRun").disabled = !!error;
+}
+["modelSize", "language", "whisperTask", "asrBackend", "separator"].forEach(id =>
+  $(id).addEventListener("change", updateAsrHint));
+$("inputPath").addEventListener("input", updateAsrHint);
+updateAsrHint();
 
 async function refreshStatus() {
   try {
     const data = await api("/api/status");
     const hw = data.hardware;
     const gpuTxt = hw.has_cuda ? "CUDA GPU" : `CPU (${hw.cpu_count} threads, int8)`;
-    const asrOk = hw.installed_backends.faster_whisper ? "ASR Ready" : "ASR Not Installed";
+    const asrOk = hw.installed_backends.faster_whisper || hw.installed_backends.whisper_cpp
+      ? "Local ASR ready" : "No local ASR";
     $("hwBadge").textContent = `${gpuTxt} • FFmpeg ${hw.ffmpeg_path ? "OK" : "Missing"} • ${asrOk}`;
     if (!$("exportDir").value) $("exportDir").value = data.default_output_dir;
 
@@ -230,7 +274,12 @@ async function hydrateFromServerJob() {
       return;
     }
     if (st.result && Array.isArray(st.result.cues) && st.result.cues.length > 0 && !state.cues.length) {
-      applyPipelineResult(st.result, false);
+      // Edited/translated cues can be newer than the last pipeline result.
+      if (state.cachedJobs.some(j => j.job_id === st.result.job_id && j.stages.edited)) {
+        await loadCachedJob(st.result.job_id, false);
+      } else {
+        applyPipelineResult(st.result, false);
+      }
       $("jobStage").textContent = st.stage || "done";
       $("jobBar").style.width = "100%";
       $("jobMessage").textContent = st.message || `Loaded ${st.result.cues.length} generated cues.`;
@@ -248,10 +297,11 @@ async function hydrateFromServerJob() {
 
 function applyPipelineResult(res, autoOpenEditor = true) {
   state.jobId = res.job_id || state.jobId;
+  state.undoStack = [];
   state.cues = Array.isArray(res.cues) ? res.cues : [];
   state.selectedCueIdx = state.cues.length ? 0 : -1;
   state.qa = res.qa || null;
-  if (res.language) $("metaLanguage").value = res.language;
+  $("metaLanguage").value = res.language || "und";
   if (res.source_path) {
     setSourceMedia(res.source_path);
   } else {
@@ -349,6 +399,8 @@ async function loadCachedJob(jobId, openEditorTab = true) {
   try {
     const data = await api(`/api/job/load?job_id=${encodeURIComponent(jobId)}`);
     state.jobId = jobId;
+    state.undoStack = [];
+    $("metaLanguage").value = data.language || "und";
     state.cues = Array.isArray(data.cues) ? data.cues : [];
     state.selectedCueIdx = state.cues.length ? 0 : -1;
     state.qa = data.qa || null;
@@ -1650,6 +1702,8 @@ applyEditorSettingsToUi();
 // TAB 3: AI TRANSLATION (GEMINI / OPENROUTER / OPENAI / OPENCODE)
 $("btnTranslateAll").onclick = async () => {
   if (!state.cues.length) return toast("No cues loaded to translate.");
+  const original = JSON.stringify(state.cues);
+  const jobId = state.jobId;
   const provider = $("translateProvider").value;
   const targetLang = $("translateTarget").value;
   const style = $("translateStyle").value;
@@ -1657,14 +1711,20 @@ $("btnTranslateAll").onclick = async () => {
   const modelOverride = $("translateModelOverride").value.trim();
   $("translateStatus").textContent = `Translating ${state.cues.length} cues to ${targetLang} via ${provider}...`;
   try {
-    const res = await api("/api/translate", {
+    $("btnTranslateAll").disabled = true;
+    const progress = $("translateProgress");
+    progress.hidden = false;
+    progress.removeAttribute("value");
+    const task = await api("/api/translate", {
       method: "POST",
       body: JSON.stringify({
         job_id: state.jobId,
         cues: state.cues,
         provider,
         target_lang: targetLang,
-        source_lang: $("language").value,
+        async: true,
+        source_lang: ["", "auto", "und"].includes($("metaLanguage").value.trim())
+          ? $("language").value : $("metaLanguage").value.trim(),
         style,
         include_romanization: includeRom,
         title: $("metaTitle").value.trim(),
@@ -1672,13 +1732,59 @@ $("btnTranslateAll").onclick = async () => {
         model_override: modelOverride,
       }),
     });
+    state.translationId = task.id;
+    $("btnCancelTranslate").disabled = false;
+    let status;
+    do {
+      status = await api("/api/translate/status?id=" + encodeURIComponent(task.id));
+      $("translateStatus").textContent = status.message;
+      if (status.batches) {
+        progress.max = status.batches;
+        progress.value = status.status === "done" ? status.batches : status.batch - 1;
+      }
+      if (status.status === "cancelled") return;
+      if (status.status === "error") throw new Error(status.message);
+      if (status.status !== "done") await new Promise(resolve => setTimeout(resolve, 600));
+    } while (status.status !== "done");
+    if (jobId !== state.jobId || JSON.stringify(state.cues) !== original) {
+      throw new Error("Cues changed during translation. Edits kept. Run again to translate them.");
+    }
+    const res = status.result;
     pushUndo();
     state.cues = res.cues;
     renderCueTable();
+    if (jobId) {
+      try {
+        await api("/api/cues/save", {
+          method: "POST",
+          body: JSON.stringify({job_id: jobId, cues: res.cues}),
+        });
+      } catch (e) {
+        $("translateStatus").textContent = "Translated in editor. Cache save failed. Use Save Edits to retry.";
+        return;
+      }
+    }
     $("translateStatus").textContent = `✓ ${res.message}`;
     toast(res.message);
   } catch (e) {
     $("translateStatus").textContent = `✕ Translate failed: ${e.message}`;
+    toast(e.message);
+  } finally {
+    state.translationId = "";
+    $("btnTranslateAll").disabled = false;
+    $("btnCancelTranslate").disabled = true;
+    $("translateProgress").hidden = true;
+  }
+};
+
+$("btnCancelTranslate").onclick = async () => {
+  if (!state.translationId) return;
+  try {
+    await api("/api/translate/cancel", {
+      method: "POST", body: JSON.stringify({id: state.translationId}),
+    });
+    $("btnCancelTranslate").disabled = true;
+  } catch (e) {
     toast(e.message);
   }
 };
@@ -1726,7 +1832,7 @@ $("btnInspectGaps").onclick = async () => {
 
 $("btnReinforceAudio").onclick = async () => {
   const provider = $("reinforceProvider").value;
-  if (provider === "openai") return toast("Select Gemini, Groq, or Remote GPU for audio repair.");
+  if (!["gemini", "groq", "remote_gpu"].includes(provider)) return toast("Select Gemini, Groq, or Remote GPU for audio repair.");
   if (!state.sourcePath && !state.jobId) return toast("Load a media file or cached job first.");
   $("reinforceStatus").textContent = `Repairing skipped gaps & weak clips via ${provider}...`;
   try {
@@ -1738,6 +1844,7 @@ $("btnReinforceAudio").onclick = async () => {
         cues: state.cues,
         qa: state.qa,
         provider,
+        model_size: $("modelSize").value,
         mode: state.mode,
         language: $("language").value,
         reference_lyrics: $("referenceLyrics").value || "",
@@ -1934,6 +2041,23 @@ $("btnSaveSecrets").onclick = async () => {
   }
 };
 
+$("btnTestTranslator").onclick = async () => {
+  const provider = $("secDefaultTranslate").value;
+  const status = $("translatorTestStatus");
+  $("btnTestTranslator").disabled = true;
+  status.textContent = "Checking " + provider + " with one Japanese sentence…";
+  try {
+    const {sample} = await api("/api/translate/test", {
+      method: "POST", body: JSON.stringify({provider}),
+    });
+    status.textContent = [provider, sample.text, sample.romanization, sample.translation].join(" • ");
+  } catch (e) {
+    status.textContent = "Test failed: " + e.message;
+  } finally {
+    $("btnTestTranslator").disabled = false;
+  }
+};
+
 $("btnTestRemoteGpu").onclick = async () => {
   $("remoteGpuStatus").textContent = "Testing Remote GPU Worker...";
   try {
@@ -1947,8 +2071,13 @@ $("btnTestRemoteGpu").onclick = async () => {
     const w = res.worker || {};
     const g = w.gpu || {};
     const eng = Object.entries(w.engines || {}).filter(([, v]) => v).map(([k]) => k).join(", ");
-    $("remoteGpuStatus").textContent = `✓ Connected! GPU: ${g.name || "Unknown"} (${g.vram_gb || 0} GB VRAM) • Engines: ${eng}`;
-    toast("Remote GPU Worker connected!");
+    const notes = [];
+    if (!g.cuda) notes.push("CPU only. Enable a GPU runtime for CUDA.");
+    if (!w.engines?.faster_whisper) notes.push("Install faster-whisper on the worker.");
+    if (!w.sparse_vad_retry || !w.vocal_chunking) notes.push("Restart with the new notebook for sparse VAD retry and chunking.");
+    $("remoteGpuStatus").textContent = [`Worker ${w.version || ""}`, g.name || "Unknown",
+      g.vram_gb == null ? "VRAM unknown" : `${g.vram_gb} GB VRAM`, eng, ...notes].join(" • ");
+    toast(notes.length ? "Worker connected with warnings" : "Remote GPU Worker connected!");
   } catch (e) {
     $("remoteGpuStatus").textContent = `✕ ${e.message}`;
     toast("Remote GPU check failed");

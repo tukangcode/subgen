@@ -14,7 +14,6 @@ import ctypes
 import glob
 import importlib.util
 import os
-import shutil
 import site
 import subprocess
 import tempfile
@@ -27,6 +26,7 @@ from typing import Any
 
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 
 def _preload_nvidia_cuda_libs() -> tuple[list[str], list[str]]:
@@ -93,7 +93,7 @@ def _preload_nvidia_cuda_libs() -> tuple[list[str], list[str]]:
 
 _PRELOADED_CUDA_LIBS, _FAILED_CUDA_LIBS = _preload_nvidia_cuda_libs()
 
-app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.4")
+app = FastAPI(title="Subgen Remote GPU Worker", version="0.5.5")
 
 WORKER_TOKEN = os.environ.get("SUBGEN_WORKER_TOKEN", "").strip()
 DEFAULT_MODEL = os.environ.get("SUBGEN_GPU_MODEL", "large-v3-turbo")
@@ -108,6 +108,8 @@ _SEP_INSTANCE: Any = None
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+# One decode at a time on a single GPU. Keep only the current Whisper model in VRAM.
+_PIPELINE_LOCK = threading.Lock()
 
 
 def _verify_auth(authorization: str | None = Header(default=None)) -> None:
@@ -129,6 +131,14 @@ def _detect_gpu() -> dict[str, Any]:
                 "vram_gb": round(props.total_memory / (1024**3), 2),
             }
     except Exception:
+        pass
+    # A standalone faster-whisper installation can run CUDA without PyTorch.
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            return {"cuda": True, "name": "CUDA (CTranslate2)", "vram_gb": None}
+    except (ImportError, RuntimeError, OSError):
         pass
     return {"cuda": False, "name": "CPU", "vram_gb": 0.0}
 
@@ -167,6 +177,10 @@ def _get_separator(work_dir: Path, status_cb=None):
         _SEP_MODEL_LOADED = SEP_MODEL
     else:
         _SEP_INSTANCE.output_dir = str(work_dir)
+        # audio-separator also caches the architecture object with its own output_dir.
+        instance = getattr(_SEP_INSTANCE, "model_instance", None)
+        if instance is not None:
+            instance.output_dir = str(work_dir)
     return _SEP_INSTANCE
 
 
@@ -216,25 +230,41 @@ def _separate_on_gpu(src_audio: Path, work_dir: Path, status_cb=None) -> Path:
     return _to_wav_16k(src_audio, work_dir / "raw_16k.wav")
 
 
-def _get_whisper(model_size: str, force_cpu: bool = False):
-    _preload_nvidia_cuda_libs()
+def _get_whisper(model_size: str, device: str):
     from faster_whisper import WhisperModel
 
-    gpu = _detect_gpu()
-    device = "cpu" if force_cpu else ("cuda" if gpu["cuda"] else "cpu")
     compute = "float16" if device == "cuda" else "int8"
     key = f"{model_size}:{device}:{compute}"
     if key not in _WHISPER_CACHE:
-        try:
-            _WHISPER_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute)
-        except Exception as exc:
-            if device == "cuda" and ("libcublas" in str(exc) or "libcudnn" in str(exc) or "CUDA" in str(exc)):
-                return _get_whisper(model_size, force_cpu=True)
-            raise
+        _WHISPER_CACHE.clear()
+        _WHISPER_CACHE[key] = WhisperModel(model_size, device=device, compute_type=compute)
     return _WHISPER_CACHE[key]
 
 
-def _decode_with_model(
+def _windows(audio: np.ndarray, chunked: bool):
+    """Split contiguous PCM at low-energy 200 ms frames, without repeating boundary lyrics."""
+    rate = 16000
+    start = 0
+    while chunked and len(audio) - start > 28 * rate:
+        # Prefer quiet cuts around 22 seconds. Keep at least 5 seconds for the tail.
+        lo = start + 17 * rate
+        hi = min(start + 27 * rate, len(audio) - 5 * rate)
+        frame = rate // 5
+        frames = audio[lo:lo + (hi - lo) // frame * frame].reshape(-1, frame)
+        energy = np.mean(frames * frames, axis=1)
+        # In flat audio prefer the center, not the left edge.
+        quiet = np.flatnonzero(energy == energy.min())
+        cut = lo + int(quiet[len(quiet) // 2]) * frame + frame // 2
+        yield start, cut
+        start = cut
+    yield start, len(audio)
+
+
+def _coverage(segments: list[dict[str, Any]]) -> float:
+    return sum(max(0.0, s["end"] - s["start"]) for s in segments if s["text"])
+
+
+def _decode_window(
     model,
     audio_arr: np.ndarray,
     lang: str | None,
@@ -244,13 +274,20 @@ def _decode_with_model(
     word_timestamps: bool,
     initial_prompt: str,
     upd_fn,
+    use_vad: bool,
+    vad_parameters: dict[str, Any] | None,
+    best_of: int,
+    offset: float,
+    duration: float,
 ) -> tuple[list[dict[str, Any]], Any]:
-    use_vad = not is_music
     segs_iter, info = model.transcribe(
         audio_arr,
         language=lang,
         task="translate" if task == "translate" else "transcribe",
         beam_size=max(1, int(beam_size)),
+        best_of=max(1, beam_size, best_of),
+        no_repeat_ngram_size=0 if is_music else 3,
+        vad_parameters=vad_parameters,
         temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
         repetition_penalty=1.12,
         compression_ratio_threshold=2.2,
@@ -261,14 +298,14 @@ def _decode_with_model(
         vad_filter=use_vad,
         condition_on_previous_text=False,
     )
-    total_dur = max(1.0, float(info.duration or (len(audio_arr) / 16000.0)))
+    window_end = offset + len(audio_arr) / 16000.0
     segments: list[dict[str, Any]] = []
     for seg in segs_iter:
         words = [
             {
                 "word": w.word,
-                "start": round(float(w.start), 3),
-                "end": round(float(w.end), 3),
+                "start": round(min(window_end, offset + float(w.start)), 3),
+                "end": round(min(window_end, offset + float(w.end)), 3),
                 "prob": round(float(w.probability), 3),
             }
             for w in (seg.words or [])
@@ -276,8 +313,8 @@ def _decode_with_model(
         segments.append(
             {
                 "id": int(seg.id),
-                "start": round(float(seg.start), 3),
-                "end": round(float(seg.end), 3),
+                "start": round(min(window_end, offset + float(seg.start)), 3),
+                "end": round(min(window_end, offset + float(seg.end)), 3),
                 "text": seg.text.strip(),
                 "avg_logprob": round(float(seg.avg_logprob), 3),
                 "no_speech_prob": round(float(seg.no_speech_prob), 3),
@@ -285,9 +322,53 @@ def _decode_with_model(
                 "words": words,
             }
         )
-        frac = min(1.0, float(seg.end) / total_dur)
-        upd_fn("transcribing", 62 + int(frac * 34), f"Decoding {seg.end:.0f}s / {total_dur:.0f}s ({len(segments)} segments)...")
+        end = segments[-1]["end"]
+        upd_fn("transcribing", 62 + int(end / duration * 34), f"Decoding {end:.0f}s / {duration:.0f}s...")
     return segments, info
+
+
+def _decode_with_model(
+    model, audio_arr: np.ndarray, lang: str | None, task: str, beam_size: int, is_music: bool,
+    word_timestamps: bool, initial_prompt: str, upd_fn, use_vad: bool | None = None,
+    vocal_chunking: bool = False, vad_parameters: dict[str, Any] | None = None, best_of: int = 1,
+) -> tuple[list[dict[str, Any]], Any]:
+    if not len(audio_arr):
+        raise ValueError("No audio samples decoded.")
+    if use_vad is None:  # compatibility with older clients
+        use_vad = not is_music
+    duration = len(audio_arr) / 16000.0
+    result = []
+    best_info = None
+    best_coverage = -1.0
+    for start, end in _windows(audio_arr, vocal_chunking):
+        chunk = audio_arr[start:end]
+        offset = start / 16000.0
+        length = len(chunk) / 16000.0
+        progress = 62 + int(start / len(audio_arr) * 34)
+        if vocal_chunking:
+            upd_fn("transcribing", progress, f"Vocal chunk {offset:.1f}–{end / 16000:.1f}s")
+
+        def decode(vad: bool):
+            return _decode_window(
+                model, chunk, lang, task, beam_size, is_music, word_timestamps, initial_prompt,
+                upd_fn, vad, vad_parameters, best_of, offset, duration,
+            )
+
+        segments, info = decode(use_vad)
+        spoken = _coverage(segments)
+        if use_vad and (not spoken or (length > 15 and spoken < 4)) and np.max(np.abs(chunk)) > 0.01:
+            upd_fn("retry_vad", progress, f"VAD kept {spoken:.1f}s of {length:.1f}s, retrying without VAD...")
+            retry, retry_info = decode(False)
+            if _coverage(retry) > spoken:
+                segments, info = retry, retry_info
+        coverage = _coverage(segments)
+        if coverage > best_coverage:
+            best_coverage = coverage
+            best_info = info
+        for segment in segments:
+            segment["id"] = len(result) + 1
+            result.append(segment)
+    return result, best_info
 
 
 def _run_gpu_pipeline(
@@ -302,14 +383,30 @@ def _run_gpu_pipeline(
     word_timestamps: bool,
     initial_prompt: str,
     status_cb=None,
+    use_vad: bool | None = None,
+    vocal_chunking: bool = False,
+    vad_parameters: dict[str, Any] | None = None,
+    best_of: int = 1,
 ) -> dict[str, Any]:
     def _upd(stage: str, pct: int, msg: str) -> None:
         if status_cb:
             status_cb(stage, pct, msg)
 
-    with tempfile.TemporaryDirectory() as tmp:
+    use_model = model_size or DEFAULT_MODEL
+    lang = None if language in ("auto", "", None) else language
+    if task not in ("transcribe", "translate"):
+        raise ValueError(f"Unknown Whisper task: {task}")
+    if (use_model.endswith(".en") or use_model.startswith("distil-")) and (lang not in (None, "en") or task == "translate"):
+        raise ValueError("Select a multilingual Whisper model for non-English audio or translation.")
+    if task == "translate" and use_model in ("turbo", "large-v3-turbo"):
+        raise ValueError("Turbo cannot translate to English. Choose medium or large-v3.")
+
+    with _PIPELINE_LOCK, tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        in_path = work / (filename or "upload.mp3")
+        suffix = Path(filename or "").suffix.lower()
+        if suffix not in {".mp3", ".wav", ".flac", ".m4a", ".opus", ".ogg"}:
+            suffix = ".mp3"
+        in_path = work / f"input{suffix}"
         in_path.write_bytes(raw_bytes)
 
         if separate_vocals:
@@ -319,34 +416,43 @@ def _run_gpu_pipeline(
             wav_16k = _to_wav_16k(in_path, work / "raw_16k.wav")
 
         audio_arr = _load_pcm16(wav_16k)
-        use_model = model_size or DEFAULT_MODEL
-        _upd("loading_whisper", 50, f"Loading Whisper '{use_model}' on GPU...")
-        model = _get_whisper(use_model)
+        device = "cuda" if _detect_gpu()["cuda"] else "cpu"
+        retry_vad = False
 
-        lang = None if language in ("auto", "", None) else language
-        is_music = mode == "music"
-        _upd("transcribing", 62, f"Transcribing on GPU ({use_model}, lang={language}, beam={beam_size})...")
+        def report(stage, pct, msg):
+            nonlocal retry_vad
+            if stage == "retry_vad":
+                retry_vad = True
+            _upd(stage, pct, msg)
 
-        try:
-            segments, info = _decode_with_model(
-                model, audio_arr, lang, task, beam_size, is_music, word_timestamps, initial_prompt, _upd
+        def run_decode(device_name: str):
+            _upd("loading_whisper", 50, f"Loading Whisper '{use_model}' on {device_name}...")
+            model = _get_whisper(use_model, device_name)
+            return _decode_with_model(
+                model, audio_arr, lang, task, beam_size, mode == "music", word_timestamps,
+                initial_prompt, report, use_vad, vocal_chunking, vad_parameters, best_of,
             )
-        except Exception as exc:
-            if "libcublas" in str(exc) or "libcudnn" in str(exc) or "CUDA" in str(exc):
-                _upd("transcribing", 58, f"CUDA lib missing ({exc}) — falling back to Colab CPU int8 seamlessly...")
-                cpu_model = _get_whisper(use_model, force_cpu=True)
-                segments, info = _decode_with_model(
-                    cpu_model, audio_arr, lang, task, beam_size, is_music, word_timestamps, initial_prompt, _upd
-                )
-            else:
-                raise
+
+        if device == "cuda":
+            try:
+                segments, info = run_decode(device)
+            except Exception as exc:
+                if not any(k in str(exc).lower() for k in ("cublas", "cudnn", "cuda")):
+                    raise
+                _upd("loading_whisper", 50, f"CUDA failed ({exc}), retrying on CPU int8...")
+                device = "cpu"
+        if device == "cpu":
+            segments, info = run_decode(device)
 
         return {
             "language": info.language,
             "language_probability": round(float(info.language_probability), 3),
-            "duration": round(float(info.duration), 3),
+            "duration": round(len(audio_arr) / 16000.0, 3),
             "model_size": f"remote_gpu:{use_model}",
-            "separated_on_gpu": separate_vocals,
+            "device": device,
+            "vad_retried": retry_vad,
+            "vocal_chunking": vocal_chunking and len(audio_arr) > 28 * 16000,
+            "separated_on_gpu": separate_vocals and wav_16k.name == "vocals_16k.wav",
             "segments": segments,
         }
 
@@ -355,7 +461,9 @@ def _run_gpu_pipeline(
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "0.5.4",
+        "version": app.version,
+        "sparse_vad_retry": True,
+        "vocal_chunking": True,
         "async_jobs": True,
         "cuda_libs_preloaded": len(_PRELOADED_CUDA_LIBS),
         "cuda_libs_loaded": _PRELOADED_CUDA_LIBS,
@@ -371,28 +479,47 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/jobs", dependencies=[Depends(_verify_auth)])
-async def submit_job(
+async def _job_inputs(
     file: UploadFile = File(...),
     mode: str = Form("music"),
     model_size: str = Form(DEFAULT_MODEL),
     language: str = Form("auto"),
     task: str = Form("transcribe"),
-    separate_vocals: str = Form("true"),
-    beam_size: int = Form(5),
-    word_timestamps: str = Form("true"),
+    separate_vocals: bool = Form(True),
+    beam_size: int = Form(5, ge=1),
+    best_of: int = Form(1, ge=1),
+    word_timestamps: bool = Form(True),
     initial_prompt: str = Form(""),
+    use_vad: bool | None = Form(None),
+    vocal_chunking: bool = Form(False),
+    vad_threshold: float = Form(0.5, ge=0, le=1),
+    vad_min_speech_ms: int = Form(250, ge=0),
+    vad_min_silence_ms: int = Form(500, ge=0),
+    vad_pad_ms: int = Form(200, ge=0),
 ) -> dict[str, Any]:
-    """Async job submission — returns immediately (<2s) so Cloudflare never fires HTTP 524!"""
-    raw_bytes = await file.read()
-    filename = file.filename or "upload.mp3"
+    return dict(
+        raw_bytes=await file.read(), filename=file.filename, mode=mode, model_size=model_size,
+        language=language, task=task, separate_vocals=separate_vocals, beam_size=beam_size,
+        best_of=best_of, word_timestamps=word_timestamps, initial_prompt=initial_prompt,
+        use_vad=use_vad, vocal_chunking=vocal_chunking,
+        vad_parameters={
+            "threshold": vad_threshold, "min_speech_duration_ms": vad_min_speech_ms,
+            "min_silence_duration_ms": vad_min_silence_ms, "speech_pad_ms": vad_pad_ms,
+        },
+    )
+
+
+@app.post("/jobs", dependencies=[Depends(_verify_auth)])
+async def submit_job(inputs: dict = Depends(_job_inputs)) -> dict[str, Any]:
+    """Enqueue without blocking the event loop during inference."""
     job_id = uuid.uuid4().hex[:12]
 
     with _JOBS_LOCK:
-        if len(_JOBS) > 20:
-            oldest = sorted(_JOBS.items(), key=lambda kv: kv[1].get("created_at", 0))[:-20]
-            for k, _ in oldest:
-                _JOBS.pop(k, None)
+        if len(_JOBS) >= 20:
+            oldest = next((k for k, j in _JOBS.items() if j["status"] in ("done", "error")), None)
+            if oldest is None:
+                raise HTTPException(status_code=429, detail="GPU queue full. Retry later.")
+            del _JOBS[oldest]
         _JOBS[job_id] = {
             "job_id": job_id,
             "status": "queued",
@@ -409,29 +536,21 @@ async def submit_job(
             if job_id in _JOBS:
                 _JOBS[job_id]["status"] = "running"
                 _JOBS[job_id]["stage"] = stage
-                _JOBS[job_id]["progress"] = pct
+                _JOBS[job_id]["progress"] = max(pct, _JOBS[job_id]["progress"])
                 _JOBS[job_id]["message"] = msg
 
     def _worker() -> None:
         try:
-            res = _run_gpu_pipeline(
-                raw_bytes=raw_bytes,
-                filename=filename,
-                mode=mode,
-                model_size=model_size,
-                language=language,
-                task=task,
-                separate_vocals=separate_vocals.lower() in ("true", "1", "yes"),
-                beam_size=beam_size,
-                word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
-                initial_prompt=initial_prompt,
-                status_cb=_set_status,
-            )
+            res = _run_gpu_pipeline(**inputs, status_cb=_set_status)
             with _JOBS_LOCK:
                 _JOBS[job_id]["status"] = "done"
                 _JOBS[job_id]["stage"] = "done"
                 _JOBS[job_id]["progress"] = 100
-                _JOBS[job_id]["message"] = f"Completed: {len(res.get('segments', []))} segments."
+                count = len(res["segments"])
+                _JOBS[job_id]["message"] = (
+                    f"Completed on {res.get('device', 'worker')}: {count} segments."
+                    if count else "No segments detected. Check audio, language and VAD."
+                )
                 _JOBS[job_id]["result"] = res
         except Exception as exc:
             with _JOBS_LOCK:
@@ -454,27 +573,5 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 
 @app.post("/transcribe", dependencies=[Depends(_verify_auth)])
-async def transcribe(
-    file: UploadFile = File(...),
-    mode: str = Form("music"),
-    model_size: str = Form(DEFAULT_MODEL),
-    language: str = Form("auto"),
-    task: str = Form("transcribe"),
-    separate_vocals: str = Form("true"),
-    beam_size: int = Form(5),
-    word_timestamps: str = Form("true"),
-    initial_prompt: str = Form(""),
-) -> dict[str, Any]:
-    raw_bytes = await file.read()
-    return _run_gpu_pipeline(
-        raw_bytes=raw_bytes,
-        filename=file.filename or "upload.mp3",
-        mode=mode,
-        model_size=model_size,
-        language=language,
-        task=task,
-        separate_vocals=separate_vocals.lower() in ("true", "1", "yes"),
-        beam_size=beam_size,
-        word_timestamps=word_timestamps.lower() in ("true", "1", "yes"),
-        initial_prompt=initial_prompt,
-    )
+async def transcribe(inputs: dict = Depends(_job_inputs)) -> dict[str, Any]:
+    return await run_in_threadpool(_run_gpu_pipeline, **inputs)

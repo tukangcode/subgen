@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subgen"
-version = "0.5.4"
+version = "0.5.5"
 description = "Portable offline-first + online-reinforced video & music subtitle workbench (GUI + TUI + Termux + Remote GPU)"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 asr = [
-    "faster-whisper>=1.0.3",
+    "faster-whisper>=1.1.1",
 ]
 mdx = [
     "audio-separator>=0.24",
@@ -34,6 +34,10 @@ align = [
 ]
 dev = [
     "pytest>=8.0",
+    "numpy>=1.24",
+    "fastapi>=0.110",
+    "python-multipart>=0.0.9",
+    "httpx>=0.27",
 ]
 
 [project.scripts]
@@ -47,4 +51,4 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "worker"]
