@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any
 
 
-def _compute_rms_envelope(audio_wav: Path, frame_ms: int = 200) -> tuple[list[float], float]:
+def _compute_rms_envelope(
+    audio_wav: Path, frame_ms: int = 200, *, start_s: float = 0.0, duration_s: float | None = None,
+) -> tuple[list[float], float]:
     """Compute per-frame RMS energy (0.0..1.0) using pure stdlib wave + math (zero extra deps)."""
     with wave.open(str(audio_wav), "rb") as wf:
         sr = wf.getframerate()
@@ -16,11 +18,17 @@ def _compute_rms_envelope(audio_wav: Path, frame_ms: int = 200) -> tuple[list[fl
         total_frames = wf.getnframes()
         if sw != 2 or sr <= 0:
             return [], 0.0
+        offset = min(total_frames, max(0, round(start_s * sr)))
+        if offset:
+            wf.setpos(offset)
+        total_frames -= offset
+        if duration_s is not None:
+            total_frames = min(total_frames, max(0, round(duration_s * sr)))
         step = max(1, int(sr * (frame_ms / 1000.0)))
         energies: list[float] = []
         read = 0
         while read < total_frames:
-            raw = wf.readframes(step)
+            raw = wf.readframes(min(step, total_frames - read))
             if not raw:
                 break
             n_samples = len(raw) // 2
@@ -32,8 +40,23 @@ def _compute_rms_envelope(audio_wav: Path, frame_ms: int = 200) -> tuple[list[fl
             mean_sq = sum(s * s for s in samples) / max(1, len(samples))
             energies.append(math.sqrt(mean_sq) / 32768.0)
             read += step
-        duration_s = total_frames / float(sr)
-        return energies, duration_s
+        return energies, total_frames / float(sr)
+
+
+def speech_restart_before(audio_wav: Path, boundary: float) -> float | None:
+    """Find a sustained onset just before a word following a long pause."""
+    try:
+        energy, _ = _compute_rms_envelope(audio_wav, 20, start_s=boundary - 1, duration_s=1)
+    except (OSError, EOFError, wave.Error):
+        return None
+    if len(energy) != 50:
+        return None
+    # The first 400 ms must be quiet. Ignore isolated clicks and weak background noise.
+    floor = max(0.01, max(energy[:20]) * 3)
+    for i in range(20, len(energy) - 3):
+        if min(energy[i:i + 3]) > floor:
+            return round(boundary - 1 + i * 0.02, 3)
+    return None
 
 
 def detect_vocal_chunks(

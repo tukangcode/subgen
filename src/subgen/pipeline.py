@@ -84,7 +84,8 @@ def run_post_and_export(
 ) -> dict[str, Any]:
     raw_segments = transcript.get("segments", [])
     kept, dropped = filter_segments(raw_segments, cfg)
-    cues = build_cues(kept, cfg)
+    audio = cache.path("audio_16k.wav") if cache and cache.exists("audio_16k.wav") else None
+    cues = build_cues(kept, cfg, audio_wav=audio)
     if not cues:
         raise RuntimeError(f"No usable cues after filtering ({len(dropped)} dropped). Check mode and audio quality.")
     qa = build_qa_report(cues, dropped, cfg)

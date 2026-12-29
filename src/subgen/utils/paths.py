@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -95,8 +96,7 @@ def configure_portable_env() -> dict[str, str]:
     return env_map
 
 
-def load_secrets() -> dict[str, str]:
-    """Load portable API keys & remote worker settings from _runtime/secrets.json (+ env fallbacks)."""
+def _stored_secrets() -> dict[str, str]:
     data = dict(_SECRET_DEFAULTS)
     if SECRETS_FILE.exists():
         try:
@@ -107,6 +107,12 @@ def load_secrets() -> dict[str, str]:
                         data[k] = raw[k].strip()
         except Exception:
             pass
+    return data
+
+
+def load_secrets() -> dict[str, str]:
+    """Environment fallbacks are only for use at runtime, never copied to disk."""
+    data = _stored_secrets()
     for k, env_name in _SECRET_ENV_FALLBACKS.items():
         if not data.get(k) and os.environ.get(env_name):
             data[k] = os.environ[env_name].strip()
@@ -116,7 +122,8 @@ def load_secrets() -> dict[str, str]:
 def save_secrets(updates: dict[str, Any]) -> dict[str, str]:
     """Persist API keys strictly inside _runtime/secrets.json (disposable & gitignored)."""
     ensure_runtime_dirs()
-    current = load_secrets()
+    current = _stored_secrets()
+    previous = load_secrets()
     for k in _SECRET_DEFAULTS:
         if k in updates and updates[k] is not None:
             val = str(updates[k]).strip()
@@ -124,8 +131,22 @@ def save_secrets(updates: dict[str, Any]) -> dict[str, str]:
             if val == "__KEEP__":
                 continue
             current[k] = val
-    SECRETS_FILE.write_text(json.dumps(current, indent=2), encoding="utf-8")
-    return current
+    # Do not forward an old environment token to a different endpoint.
+    for url, key in (("remote_gpu_url", "remote_gpu_token"), ("openai_base_url", "openai_api_key")):
+        if url not in updates or current[url].rstrip("/") == previous[url].rstrip("/"):
+            continue
+        if updates.get(key) in (None, "__KEEP__"):
+            current[key] = ""
+        if not current[key] and os.getenv(_SECRET_ENV_FALLBACKS[key]):
+            raise ValueError("Provide a new credential or unset the old environment key before changing the URL.")
+    with tempfile.NamedTemporaryFile(dir=SECRETS_FILE.parent, delete=False) as tmp:
+        path = Path(tmp.name)
+        tmp.write(json.dumps(current, indent=2).encode())
+    try:
+        path.replace(SECRETS_FILE)
+    finally:
+        path.unlink(missing_ok=True)
+    return load_secrets()
 
 
 def mask_secrets(secrets: dict[str, str]) -> dict[str, Any]:

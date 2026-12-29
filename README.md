@@ -22,13 +22,17 @@ See the [worker guide](worker/WORKER_GUIDE.md) for setup, the CLI and troublesho
 5. **Build release bundles**: Double-click **`build.bat`** (builds wheel, sdist, Windows ZIP, and Termux tarball in `dist\`).
 
 ### Android / Termux (ARM64)
+
+Grant storage access once with `termux-setup-storage`. Extract the Android release in your Termux home directory.
+
 ```bash
-termux-setup-storage
-chmod +x termux/*.sh
-./termux/setup_termux.sh   # portable venv + native ARM64 whisper.cpp in _runtime/
-./termux/launch_tui.sh     # terminal workbench
-./termux/launch_gui.sh     # web studio at http://127.0.0.1:8765/
+cd ~
+tar -xzf ~/storage/downloads/subgen-0.5.5-termux-portable.tar.gz
+cd ~/subgen-0.5.5-termux
+bash subgen.sh
 ```
+
+Choose **1** for the Python + FFmpeg remote client or **2** to build whisper.cpp locally. In a source checkout run `bash subgen.sh` from the project root. For a GPU worker, use **7 → 1** for URL and token, then **7 → 2** for a health check. Use **1** for transcription, **7 → 3** to configure a translation provider and **8** for Japanese → Indonesian with romaji. See the [Termux guide](termux/TERMUX_GUIDE.md) for offline models, output folders and editor controls.
 
 ## Key Capabilities
 - **100% Portable Single-Folder `_runtime\`**: All venv packages, downloaded Whisper / MDX-Net ONNX / Demucs / `whisper.cpp` models, stage caches, portable FFmpeg drop-in, and API secrets (`_runtime/secrets.json`) live strictly inside `_runtime\`. Relative cache paths survive external SSD drive-letter changes (`E:\` ↔ `F:\`). Delete `_runtime\` anytime to dispose of everything cleanly.

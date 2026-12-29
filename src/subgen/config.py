@@ -1,10 +1,9 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 from subgen.utils.paths import CACHE_DIR, PROJECT_ROOT, configure_portable_env
 
@@ -102,10 +101,13 @@ class SubgenConfig:
         preset_path = DEFAULT_CONFIGS_DIR / f"{mode}.yaml"
         data: dict[str, Any] = {}
         if preset_path.exists():
-            with preset_path.open("r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f) or {}
-                if isinstance(loaded, dict):
-                    data.update(loaded)
+            import yaml
+
+            data = yaml.safe_load(preset_path.read_text(encoding="utf-8")) or {}
+        elif preset_path.with_suffix(".json").exists():
+            data = json.loads(preset_path.with_suffix(".json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid preset: {mode}")
 
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in valid_names}

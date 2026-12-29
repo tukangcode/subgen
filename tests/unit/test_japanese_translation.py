@@ -195,3 +195,46 @@ def test_japanese_word_timing_kept_when_provider_adds_spaces():
     rendered = build_cues([{"text": "日本", "start": 1, "end": 2, "words": words}], SubgenConfig())[0]
     assert rendered.text == "日本" and rendered.words[1]["start"] == 1.4
     assert words[1]["word"] == "本 "
+
+
+def test_only_rejoin_stranded_kanji_when_vad_and_audio_support_it(tmp_path):
+    import wave
+    from array import array
+
+    from subgen.config import SubgenConfig
+    from subgen.post.qa import build_qa_report
+    from subgen.post.segment import build_cues
+
+    cfg = SubgenConfig(asr_backend="remote_gpu", language="ja", use_vad=True)
+    audio = tmp_path / "sample.wav"
+    origin = {"word": "興", "start": 1.0, "end": 1.5}
+    segments = [
+        {"start": 0, "end": 1.0, "text": "どうぞ。"},
+        {"start": 1.0, "end": 5.0, "text": "興味がある", "words": [
+            origin, {"word": "味", "start": 4.0, "end": 4.2},
+            {"word": "がある", "start": 4.2, "end": 5.0},
+        ]},
+    ]
+
+    def write_clip(onset):
+        with wave.open(str(audio), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", ""))
+            wav.writeframes(array("h", [0] * int(16000 * onset) + [5000, -5000] * 12000).tobytes())
+
+    write_clip(3.8)
+    cues = build_cues(segments, cfg, audio_wav=audio)
+    assert len(cues) == 2 and cues[1].text == "興味がある"
+    assert cues[1].start == 3.8 and cues[1].end == 5.0
+    assert origin == {"word": "興", "start": 1.0, "end": 1.5}
+    report = build_qa_report(cues, [], cfg)
+    assert any(w["type"] == "estimated_start" and w["cue"] == 2 for w in report["warnings"])
+
+    assert len(build_cues(segments, cfg)) == 3
+    cfg.mode = "music"
+    assert len(build_cues(segments, cfg, audio_wav=audio)) == 3
+    cfg.mode = "speech"
+    cfg.use_vad = False
+    assert len(build_cues(segments, cfg, audio_wav=audio)) == 3
+    cfg.use_vad = True
+    write_clip(3.0)  # Sustained sound across the candidate gap is not a restart.
+    assert len(build_cues(segments, cfg, audio_wav=audio)) == 3

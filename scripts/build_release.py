@@ -32,6 +32,7 @@ WINDOWS_FILES = [
     "build.bat",
 ]
 TERMUX_FILES = [
+    "subgen.sh",
     "termux/setup_termux.sh",
     "termux/launch_tui.sh",
     "termux/launch_gui.sh",
@@ -135,7 +136,9 @@ def build_wheel() -> Path:
             zf.writestr(arc, raw)
             records.append((arc, _wheel_hash(raw), len(raw)))
 
-        for preset in sorted((ROOT / "configs").glob("*.yaml")):
+        for preset in sorted((ROOT / "configs").glob("*")):
+            if preset.suffix not in (".yaml", ".json"):
+                continue
             arc = f"subgen/configs/{preset.name}"
             raw = preset.read_bytes()
             zf.writestr(arc, raw)
@@ -213,11 +216,17 @@ def build_termux_portable_tarball() -> Path:
         for folder in ("src", "configs", "scripts", "worker"):
             d = ROOT / folder
             if d.exists():
-                files.extend(_iter_tree(d))
+                files.extend(p for p in _iter_tree(d) if not any(x.endswith(".egg-info") for x in p.parts))
 
         for p in files:
             rel_posix = p.relative_to(ROOT).as_posix()
             raw = _bundle_bytes(p)
+            # Convert source presets once, so Termux needs no pip or compiler for remote jobs.
+            if p.parent == ROOT / "configs" and p.suffix == ".yaml":
+                import yaml
+
+                rel_posix = p.with_suffix(".json").relative_to(ROOT).as_posix()
+                raw = (json.dumps(yaml.safe_load(raw), indent=2, ensure_ascii=False) + "\n").encode()
             if p.suffix == ".sh":
                 raw = raw.replace(b"\r\n", b"\n")
             info = tarfile.TarInfo(name=f"{prefix}/{rel_posix}")
