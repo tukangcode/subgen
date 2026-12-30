@@ -2,19 +2,31 @@
 setlocal
 cd /d "%~dp0"
 
-set "RUNTIME=%~dp0_runtime"
-set "HF_HOME=%RUNTIME%\models\huggingface"
-set "HUGGINGFACE_HUB_CACHE=%RUNTIME%\models\huggingface\hub"
-set "TORCH_HOME=%RUNTIME%\models\torch"
-set "XDG_CACHE_HOME=%RUNTIME%\models\xdg"
-set "PIP_CACHE_DIR=%RUNTIME%\pip_cache"
-set "PATH=%RUNTIME%\tools;%PATH%"
-set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+set "RUNTIME=%ROOT%\_runtime"
 
-if exist "%RUNTIME%\venv\Scripts\python.exe" (
-    set "PY=%RUNTIME%\venv\Scripts\python.exe"
-) else (
-    set "PY=python"
-)
+call "%ROOT%\scripts\resolve_python.bat"
 
+if "%PY_KIND%"=="portable" goto :launch
+if "%PY_KIND%"=="root_portable" goto :launch
+if "%PY_KIND%"=="legacy_venv" goto :launch
+
+if "%LEGACY_VENV_BROKEN%"=="1" goto :prompt_setup
+if not defined PY goto :prompt_setup
+"%PY%" -c "import yaml" >nul 2>&1
+if errorlevel 1 goto :prompt_setup
+goto :launch
+
+:prompt_setup
+echo Portable Python in _runtime\python is not installed yet or legacy _runtime\venv is broken.
+set "RUN_SETUP=Y"
+set /p RUN_SETUP="Run setup_portable.bat now to install portable Python inside _runtime\python? [Y/n]: "
+if /i "%RUN_SETUP%"=="N" exit /b 1
+call "%ROOT%\setup_portable.bat" --no-pause
+if errorlevel 1 exit /b 1
+call "%ROOT%\scripts\resolve_python.bat"
+if not defined PY exit /b 1
+
+:launch
 "%PY%" -m subgen tui

@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from pathlib import Path
+import sys
+import sysconfig
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_DIR = PROJECT_ROOT / "_runtime"
+PYTHON_DIR = RUNTIME_DIR / "python"
 VENV_DIR = RUNTIME_DIR / "venv"
 MODELS_DIR = RUNTIME_DIR / "models"
 HF_DIR = MODELS_DIR / "huggingface"
@@ -83,6 +86,7 @@ def configure_portable_env() -> dict[str, str]:
         "AUDIO_SEPARATOR_MODEL_DIR": str(MDX_MODELS_DIR),
         "PIP_CACHE_DIR": str(PIP_CACHE_DIR),
         "HF_HUB_DISABLE_SYMLINKS_WARNING": "1",
+        "PYTHONNOUSERSITE": "1",
     }
     for k, v in env_map.items():
         os.environ[k] = v
@@ -186,13 +190,14 @@ def to_portable_rel(path: Path, base: Path) -> str:
 
 def from_portable_rel(stored: str, base: Path) -> Path:
     """Resolve stored relative or legacy absolute path cleanly even if USB drive letter changed."""
+    is_win_abs = len(stored) >= 3 and stored[1] == ":" and stored[2] in ("\\", "/")
     p = Path(stored)
-    if not p.is_absolute():
+    if not p.is_absolute() and not is_win_abs:
         return (base / p).resolve()
     if p.exists():
         return p
     # Fallback: recover relative suffix after '_runtime/cache/<job_id>/' if drive letter changed
-    parts = p.parts
+    parts = PureWindowsPath(stored).parts if is_win_abs else p.parts
     if base.name in parts:
         idx = parts.index(base.name)
         cand = base.joinpath(*parts[idx + 1 :])
@@ -297,8 +302,126 @@ def list_saved_models() -> list[dict[str, Any]]:
     return items
 
 
+def is_portable_python(exe: Path | str | None = None, project_root: Path | None = None) -> bool:
+    """Return True if the active Python interpreter is self-contained inside <project>."""
+    root = (project_root or PROJECT_ROOT).resolve()
+    raw_exe = Path(os.path.abspath(str(exe or sys.executable)))
+    try:
+        raw_exe.relative_to(root)
+    except ValueError:
+        # Also test resolved path in case of macOS/Windows drive-alias symlinks
+        try:
+            raw_exe.resolve().relative_to(root)
+        except ValueError:
+            return False
+
+    if raw_exe.is_symlink():
+        try:
+            raw_exe.resolve().relative_to(root)
+        except ValueError:
+            return False
+
+    for cfg_dir in (raw_exe.parent, raw_exe.parent.parent):
+        cfg = cfg_dir / "pyvenv.cfg"
+        if cfg.exists():
+            home_val = ""
+            try:
+                for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        if k.strip().lower() == "home":
+                            home_val = v.strip()
+                            break
+            except OSError:
+                return False
+            if not home_val:
+                return False
+            try:
+                Path(home_val).resolve().relative_to(root)
+            except ValueError:
+                return False
+    return True
+
+
+def sync_portable_pth(
+    site_packages: Path | None = None,
+    project_root: Path | None = None,
+    python_root: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure portable Python inside <project>/_runtime uses relative paths (no hardcoded drive letters)."""
+    root = (project_root or PROJECT_ROOT).resolve()
+    src_dir = root / "src"
+    if site_packages is None:
+        purelib = sysconfig.get_path("purelib")
+        site_packages = Path(purelib) if purelib else Path(sys.prefix) / "Lib" / "site-packages"
+    sp = Path(os.path.abspath(str(site_packages)))
+    py_root = Path(os.path.abspath(str(python_root or sys.prefix)))
+
+    try:
+        sp.resolve().relative_to(root)
+    except ValueError:
+        return {"portable": False, "site_packages": str(sp), "removed_editable": [], "patched_embed_pth": []}
+
+    sp.mkdir(parents=True, exist_ok=True)
+    rel_src = os.path.relpath(src_dir, sp.resolve())
+    pth_file = sp / "_subgen_portable.pth"
+    pth_file.write_text(f"{rel_src}\n", encoding="utf-8")
+
+    removed: list[str] = []
+    for pattern in (
+        "__editable__.subgen-*.pth",
+        "__editable___subgen_*_finder.py",
+        "subgen.egg-link",
+    ):
+        for stale in sp.glob(pattern):
+            try:
+                stale.unlink()
+                removed.append(stale.name)
+            except OSError:
+                pass
+
+    patched_embed_pth: list[str] = []
+    for embed_pth in py_root.glob("python*._pth"):
+        raw_lines = embed_pth.read_text(encoding="utf-8", errors="ignore").splitlines()
+        lines = [ln.strip() for ln in raw_lines if ln.strip()]
+        rel_from_py = os.path.relpath(src_dir, py_root.resolve())
+        out_lines: list[str] = []
+        has_site = False
+        for ln in lines:
+            if ln.replace(" ", "") == "#importsite":
+                if not has_site:
+                    out_lines.append("import site")
+                    has_site = True
+            else:
+                if ln == "import site":
+                    has_site = True
+                if ln not in out_lines:
+                    out_lines.append(ln)
+        site_rel = r"Lib\site-packages" if os.name == "nt" else "Lib/site-packages"
+        for needed in (".", site_rel, rel_from_py):
+            if needed not in out_lines:
+                if "import site" in out_lines:
+                    out_lines.insert(out_lines.index("import site"), needed)
+                else:
+                    out_lines.append(needed)
+        if not has_site:
+            out_lines.append("import site")
+        embed_pth.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        patched_embed_pth.append(embed_pth.name)
+
+    return {
+        "portable": True,
+        "site_packages": str(sp),
+        "pth_file": str(pth_file),
+        "rel_src": rel_src,
+        "removed_editable": removed,
+        "patched_embed_pth": patched_embed_pth,
+    }
+
+
 def storage_summary() -> dict[str, Any]:
     buckets = {
+        "python": PYTHON_DIR,
         "venv": VENV_DIR,
         "models": MODELS_DIR,
         "tools": TOOLS_DIR,
@@ -318,3 +441,9 @@ def storage_summary() -> dict[str, Any]:
         "total_runtime_human": format_bytes(total_runtime),
         "models": list_saved_models(),
     }
+
+
+if __name__ == "__main__":
+    if "--sync-portable-pth" in sys.argv[1:]:
+        print(json.dumps(sync_portable_pth(), indent=2))
+

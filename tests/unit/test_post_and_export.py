@@ -207,11 +207,20 @@ def test_tui_and_termux_scripts_integrity():
         assert raw.startswith(b"#!/usr/bin/env bash\n"), f"{rel} missing LF shebang"
         assert b"\r\n" not in raw, f"{rel} contains CRLF line endings!"
 
-    # Verify Windows .bat launchers use CRLF and never contain unescaped ')' inside echo lines in blocks
-    for rel in ("launch_gui.bat", "launch_tui.bat", "setup_portable.bat", "clean_cache.bat", "build.bat"):
+    # Verify Windows .bat and .ps1 launchers use CRLF, are pure ASCII, and stay safe for cmd.exe / PowerShell 5.1
+    for rel in (
+        "launch_gui.bat",
+        "launch_tui.bat",
+        "setup_portable.bat",
+        "clean_cache.bat",
+        "build.bat",
+        "scripts/resolve_python.bat",
+        "scripts/bootstrap_python.ps1",
+    ):
         raw = (PROJECT_ROOT / rel).read_bytes()
         assert b"\r\n" in raw, f"{rel} missing CRLF line endings"
         assert b"\n" not in raw.replace(b"\r\n", b""), f"{rel} has bare LF"
+        raw.decode("ascii")  # Pure ASCII avoids Windows ANSI/BOM encoding issues in cmd.exe & PowerShell 5.1
 
 
 def test_fast_preset_and_speed_profiles():
@@ -497,6 +506,110 @@ def test_remote_gpu_async_jobs_polling(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_portable_python_detection_and_relocatable_pth(tmp_path: Path):
+    import shutil
+    import zipfile
+
+    from subgen.utils.paths import is_portable_python, storage_summary, sync_portable_pth
+
+    # 1. Storage summary exposes the portable python bucket alongside legacy venv
+    st = storage_summary()
+    assert "python" in st["paths"]
+    assert "python" in st["sizes_bytes"]
+    assert "python" in st["sizes_human"]
+
+    # 2. Simulate a portable Windows subgen folder on drive G:\ with standalone _runtime/python
+    proj_g = tmp_path / "drive_g" / "subgen"
+    src_pkg = proj_g / "src" / "subgen"
+    src_pkg.mkdir(parents=True)
+    (src_pkg / "__init__.py").write_text('__version__ = "test"\n', encoding="utf-8")
+
+    py_dir = proj_g / "_runtime" / "python"
+    sp = py_dir / "Lib" / "site-packages"
+    sp.mkdir(parents=True)
+    fake_py = py_dir / "python.exe"
+    fake_py.write_bytes(b"MZ")
+
+    # Standalone python inside _runtime/python IS portable
+    assert is_portable_python(fake_py, project_root=proj_g) is True
+
+    # Legacy venv pointing to external host C:\Users\...\Python312 is NOT portable
+    legacy_venv = proj_g / "_runtime" / "venv"
+    (legacy_venv / "Scripts").mkdir(parents=True)
+    legacy_py = legacy_venv / "Scripts" / "python.exe"
+    legacy_py.write_bytes(b"MZ")
+    (legacy_venv / "pyvenv.cfg").write_text("home = C:\\Users\\OldPC\\AppData\\Local\\Programs\\Python\\Python312\n", encoding="utf-8")
+    assert is_portable_python(legacy_py, project_root=proj_g) is False
+
+    # External host Python outside project_root is NOT portable
+    host_py = tmp_path / "host_python" / "python.exe"
+    host_py.parent.mkdir(parents=True)
+    host_py.write_bytes(b"MZ")
+    assert is_portable_python(host_py, project_root=proj_g) is False
+
+    # 3. Plant stale hardcoded editable shims + embeddable ._pth and verify sync_portable_pth cleans & makes them relative
+    (sp / "__editable__.subgen-0.5.5.pth").write_text("G:\\subgen\\src\n", encoding="utf-8")
+    (sp / "__editable___subgen_0_5_5_finder.py").write_text("MAPPING = {'subgen': 'G:\\\\subgen\\\\src\\\\subgen'}\n", encoding="utf-8")
+    embed_pth = py_dir / "python312._pth"
+    embed_pth.write_text("python312.zip\n.\n#import site\n", encoding="utf-8")
+
+    res = sync_portable_pth(site_packages=sp, project_root=proj_g, python_root=py_dir)
+    assert res["portable"] is True
+    assert not Path(res["rel_src"]).is_absolute()
+    assert "__editable__.subgen-0.5.5.pth" in res["removed_editable"]
+    assert "__editable___subgen_0_5_5_finder.py" in res["removed_editable"]
+    assert not (sp / "__editable__.subgen-0.5.5.pth").exists()
+    assert not (sp / "__editable___subgen_0_5_5_finder.py").exists()
+    assert "python312._pth" in res["patched_embed_pth"]
+    patched_lines = embed_pth.read_text(encoding="utf-8").splitlines()
+    assert "import site" in patched_lines
+    assert "#import site" not in patched_lines
+
+    # 4. Simulate moving USB/SSD to a completely different path/drive (drive_g -> drive_e/moved/subgen)
+    proj_e = tmp_path / "drive_e" / "moved" / "subgen"
+    proj_e.parent.mkdir(parents=True)
+    shutil.move(str(proj_g), str(proj_e))
+
+    moved_sp = proj_e / "_runtime" / "python" / "Lib" / "site-packages"
+    rel_line = (moved_sp / "_subgen_portable.pth").read_text(encoding="utf-8").strip()
+    resolved_src = (moved_sp / rel_line).resolve()
+    assert resolved_src == (proj_e / "src").resolve()
+    assert (resolved_src / "subgen" / "__init__.py").exists()
+
+    # 5. Verify bootstrap_python.ps1 has pinned SHA256 + embeddable fallback, and build_release includes Windows scripts
+    from subgen.utils.paths import PROJECT_ROOT
+
+    ps1_text = (PROJECT_ROOT / "scripts" / "bootstrap_python.ps1").read_text(encoding="ascii")
+    assert "python-build-standalone" in ps1_text
+    assert "Get-FileHash" in ps1_text
+    assert '$embedVer = "3.12.10"' in ps1_text
+    assert "python-$embedVer-embed" in ps1_text
+
+    # Confirm build_release packages the portable bootstrap helpers inside Windows ZIP
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_release", PROJECT_ROOT / "scripts" / "build_release.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.VERSION == "0.5.5"
+    old_dist = mod.DIST
+    mod.DIST = tmp_path / "dist"
+    mod.DIST.mkdir(parents=True, exist_ok=True)
+    try:
+        win_zip = mod.build_windows_portable_zip()
+        with zipfile.ZipFile(win_zip, "r") as zf:
+            names = set(zf.namelist())
+        prefix = f"subgen-{mod.VERSION}-windows"
+        assert f"{prefix}/setup_portable.bat" in names
+        assert f"{prefix}/launch_gui.bat" in names
+        assert f"{prefix}/scripts/bootstrap_python.ps1" in names
+        assert f"{prefix}/scripts/resolve_python.bat" in names
+    finally:
+        mod.DIST = old_dist
+
 
 
 

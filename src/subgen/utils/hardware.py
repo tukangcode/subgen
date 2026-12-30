@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 
-from subgen.utils.paths import is_termux, resolve_tool, storage_summary
+from subgen.utils.paths import is_portable_python, is_termux, resolve_tool, storage_summary
 
 
 @dataclass
@@ -17,6 +17,7 @@ class HardwareReport:
     machine: str
     is_termux: bool
     python_executable: str
+    python_is_portable: bool
     cpu_count: int
     ffmpeg_path: str | None
     ffprobe_path: str | None
@@ -61,6 +62,7 @@ def detect_hardware() -> HardwareReport:
         machine=platform.machine(),
         is_termux=is_termux(),
         python_executable=sys.executable,
+        python_is_portable=is_portable_python(sys.executable),
         cpu_count=os.cpu_count() or 2,
         ffmpeg_path=resolve_tool("ffmpeg"),
         ffprobe_path=resolve_tool("ffprobe"),

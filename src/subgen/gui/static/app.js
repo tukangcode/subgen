@@ -1838,14 +1838,22 @@ $("btnExportRelease").onclick = async () => {
 function renderStorageData(st, jobs, backends) {
   const sc = $("storageCards");
   sc.innerHTML = "";
-  const items = [
-    ["Portable Venv", st.sizes_human.venv, st.paths.venv],
+  const pyBytes = (st.sizes_bytes && st.sizes_bytes.python) || 0;
+  const venvBytes = (st.sizes_bytes && st.sizes_bytes.venv) || 0;
+  const items = [];
+  if (st.paths.python && (pyBytes > 0 || venvBytes === 0)) {
+    items.push(["Portable Python", st.sizes_human.python || "0 B", st.paths.python]);
+  }
+  if (st.paths.venv && venvBytes > 0) {
+    items.push([pyBytes > 0 ? "Legacy Venv (safe to delete)" : "Portable Venv", st.sizes_human.venv, st.paths.venv]);
+  }
+  items.push(
     ["AI Models (Whisper/Demucs)", st.sizes_human.models, st.paths.models],
     ["Stage Cache", st.sizes_human.cache, st.paths.cache],
     ["Portable Tools Drop-in", st.sizes_human.tools, st.paths.tools],
     ["Pip Cache", st.sizes_human.pip_cache, st.paths.pip_cache],
     ["Total Disposable _runtime", st.total_runtime_human, st.runtime_dir],
-  ];
+  );
   items.forEach(([label, size, p]) => {
     const d = document.createElement("div");
     d.className = "storage-box";
@@ -1986,7 +1994,7 @@ document.querySelectorAll("[data-install]").forEach((btn) => {
         method: "POST",
         body: JSON.stringify({ extra: btn.dataset.install }),
       });
-      toast(`Installing ${btn.dataset.install} into portable venv...`);
+      toast(`Installing ${btn.dataset.install} into portable runtime...`);
       if (state.installTimer) clearInterval(state.installTimer);
       state.installTimer = setInterval(async () => {
         const st = await api("/api/install-status");
