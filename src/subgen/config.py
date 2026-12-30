@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from subgen.utils.paths import CACHE_DIR, PROJECT_ROOT, configure_portable_env
 
 DEFAULT_CONFIGS_DIR = PROJECT_ROOT / "configs"
+if not DEFAULT_CONFIGS_DIR.is_dir():
+    DEFAULT_CONFIGS_DIR = Path(__file__).parent / "configs"
 configure_portable_env()
 
 SPEED_PROFILES: dict[str, dict[str, Any]] = {
@@ -78,15 +79,35 @@ class SubgenConfig:
     formats: list[str] = field(default_factory=lambda: ["srt", "vtt", "json"])
     cache_dir: str = field(default_factory=lambda: str(CACHE_DIR))
 
+    def __post_init__(self) -> None:
+        if (self.language or "").lower().strip() in ("ja", "jp", "japanese", "ja-jp", "ja_jp"):
+            self.language = "ja"
+
+    def validate_asr(self) -> None:
+        if self.task not in ("transcribe", "translate"):
+            raise ValueError(f"Unsupported Whisper task: {self.task}")
+        if self.asr_backend in ("gemini", "groq"):
+            if self.task == "translate":
+                raise ValueError("Use Transcribe with this API, then AI Translation in the editor.")
+            return
+        english_only = self.model_size.endswith(".en") or self.model_size.startswith("distil-")
+        if english_only and (self.language not in ("auto", "en", "", None) or self.task == "translate"):
+            raise ValueError(f"{self.model_size} is English-only. Choose a multilingual model such as small or large-v3.")
+        if self.task == "translate" and self.model_size in ("turbo", "large-v3-turbo"):
+            raise ValueError("Turbo cannot translate to English. Choose medium or large-v3, or Transcribe and use AI Translation.")
+
     @classmethod
     def from_preset(cls, mode: str, overrides: dict[str, Any] | None = None) -> "SubgenConfig":
         preset_path = DEFAULT_CONFIGS_DIR / f"{mode}.yaml"
         data: dict[str, Any] = {}
         if preset_path.exists():
-            with preset_path.open("r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f) or {}
-                if isinstance(loaded, dict):
-                    data.update(loaded)
+            import yaml
+
+            data = yaml.safe_load(preset_path.read_text(encoding="utf-8")) or {}
+        elif preset_path.with_suffix(".json").exists():
+            data = json.loads(preset_path.with_suffix(".json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid preset: {mode}")
 
         valid_names = {f.name for f in fields(cls)}
         filtered = {k: v for k, v in data.items() if k in valid_names}
@@ -103,4 +124,6 @@ class SubgenConfig:
             for k, v in overrides.items():
                 if v is not None and k in valid_names:
                     filtered[k] = v
+        if overrides and overrides.get("separator") and overrides.get("separate_vocals") is None:
+            filtered["separate_vocals"] = overrides["separator"] != "none"
         return cls(**filtered)

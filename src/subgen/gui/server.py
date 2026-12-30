@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,6 +80,7 @@ class _TaskManager:
             "result": None,
             "logs": [],
         }
+        self.translation: dict[str, Any] = {}
         self.installer: dict[str, Any] = {
             "running": False,
             "target": "",
@@ -104,7 +106,7 @@ class _TaskManager:
             def _progress(stage: str, pct: int, msg: str) -> None:
                 with self._lock:
                     self.active_job["stage"] = stage
-                    self.active_job["progress"] = pct
+                    self.active_job["progress"] = max(pct, self.active_job["progress"])
                     self.active_job["message"] = msg
                     self.active_job["logs"].append(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
@@ -129,8 +131,7 @@ class _TaskManager:
                         else None
                     ),
                     "separator": payload.get("separator"),
-                    "separate_vocals": bool(payload.get("separator") not in (None, "", "none")),
-                    "use_vad": bool(payload.get("use_vad", True)),
+                    "use_vad": payload.get("use_vad"),
                     "max_cpl": int(payload["max_cpl"]) if payload.get("max_cpl") else None,
                     "max_cps": float(payload["max_cps"]) if payload.get("max_cps") else None,
                     "initial_prompt": (payload.get("initial_prompt") or "").strip() or None,
@@ -166,6 +167,50 @@ class _TaskManager:
 
         threading.Thread(target=_worker, daemon=True).start()
         return True
+
+    def start_translation(self, options: dict[str, Any]) -> str | None:
+        """Keep translation separate from ASR. Only the editor can apply a completed result."""
+        with self._lock:
+            if self.translation.get("status") in ("running", "cancelling"):
+                return None
+            job = {
+                "id": uuid.uuid4().hex, "status": "running", "batch": 0, "batches": 0,
+                "message": "Starting translation…",
+            }
+            self.translation = job
+
+        def progress(batch: int, batches: int) -> None:
+            with self._lock:
+                if job["status"] == "cancelling":
+                    raise InterruptedError("Translation cancelled.")
+                job.update(batch=batch, batches=batches, message=f"Translating batch {batch}/{batches}…")
+
+        def run() -> None:
+            try:
+                result = translate_cues(**options, progress_cb=progress)
+            except Exception as exc:
+                with self._lock:
+                    if job["status"] == "cancelling":
+                        job.update(status="cancelled", message="Translation cancelled.")
+                    else:
+                        job.update(status="error", message=str(exc))
+                return
+            with self._lock:
+                if job["status"] == "cancelling":
+                    job.update(status="cancelled", message="Translation cancelled.")
+                else:
+                    job.update(status="done", result=result, message=result["message"])
+
+        threading.Thread(target=run, daemon=True).start()
+        return job["id"]
+
+    def translation_snapshot(self, task_id: str, cancel: bool = False) -> dict[str, Any] | None:
+        with self._lock:
+            if self.translation.get("id") != task_id:
+                return None
+            if cancel and self.translation["status"] == "running":
+                self.translation.update(status="cancelling", message="Cancelling after the current request…")
+            return dict(self.translation)
 
     def start_install(self, extra: str) -> bool:
         allowed = {"asr", "mdx", "music", "vad", "align", "dev"}
@@ -431,6 +476,9 @@ class SubgenHandler(BaseHTTPRequestHandler):
                         "cached_jobs": list_cached_jobs(CACHE_DIR),
                     }
                 )
+            elif path == "/api/translate/status":
+                job = TASKS.translation_snapshot((qs.get("id") or [""])[0])
+                self._send_json(job or {"error": "Translation task not found."}, status=200 if job else 404)
             elif path == "/api/job-status":
                 self._send_json(TASKS.job_snapshot())
             elif path == "/api/install-status":
@@ -469,7 +517,8 @@ class SubgenHandler(BaseHTTPRequestHandler):
                         for i, s in enumerate(raw.get("segments", []))
                     ]
                 qa = cache.read_json("qa_report.json") if cache.exists("qa_report.json") else {}
-                self._send_json({"job_id": job_id, "media_info": info, "cues": cues, "qa": qa})
+                language = cache.read_json("cue_language.json") if cache.exists("cue_language.json") else "auto"
+                self._send_json({"job_id": job_id, "media_info": info, "cues": cues, "qa": qa, "language": language})
             elif path == "/api/media":
                 media_path = (qs.get("path") or [""])[0]
                 job_id = (qs.get("job_id") or [""])[0]
@@ -617,6 +666,7 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     audio_wav=audio_wav,
                     cues=body.get("cues") or [],
                     provider=str(body.get("provider") or "gemini"),
+                    model_size=body.get("model_size"),
                     mode=str(body.get("mode") or "music"),
                     language=str(body.get("language") or "auto"),
                     qa=body.get("qa"),
@@ -636,8 +686,23 @@ class SubgenHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(res)
 
+            elif path == "/api/translate/test":
+                provider = str(body.get("provider") or "gemini")
+                sample = translate_cues(
+                    [{"index": 1, "text": "今日は晴れです。"}], target_lang="id", source_lang="ja",
+                    provider=provider, style="natural_subtitles", include_romanization=True,
+                )
+                self._send_json({"ok": True, "provider": provider, "sample": sample["cues"][0]})
+
+            elif path == "/api/translate/cancel":
+                job = TASKS.translation_snapshot(str(body.get("id") or ""), cancel=True)
+                self._send_json(job or {"error": "Translation task not found."}, status=200 if job else 404)
+
             elif path == "/api/translate":
-                res = translate_cues(
+                if not body.get("cues"):
+                    self._send_json({"error": "No cues to translate."}, status=400)
+                    return
+                options = dict(
                     cues=body.get("cues") or [],
                     target_lang=str(body.get("target_lang") or "en"),
                     provider=str(body.get("provider") or "gemini"),
@@ -648,10 +713,17 @@ class SubgenHandler(BaseHTTPRequestHandler):
                     artist=str(body.get("artist") or ""),
                     model_override=str(body.get("model_override") or ""),
                 )
-                job_id = str(body.get("job_id") or "")
-                if job_id and res.get("cues"):
-                    StageCache(CACHE_DIR, job_id).write_json("edited_cues.json", res["cues"])
-                self._send_json(res)
+                if body.get("async", True):
+                    task_id = TASKS.start_translation(options)
+                    if task_id:
+                        self._send_json({"id": task_id}, status=202)
+                    else:
+                        self._send_json({"error": "Another translation is running."}, status=409)
+                else:
+                    res = translate_cues(**options)
+                    if body.get("job_id"):
+                        StageCache(CACHE_DIR, str(body["job_id"])).write_json("edited_cues.json", res["cues"])
+                    self._send_json(res)
 
             elif path == "/api/cache/clean":
                 action = str(body.get("action", "all_cache"))

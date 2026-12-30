@@ -27,6 +27,11 @@ def build_qa_report(
         if dur < cfg.min_duration_s:
             warnings.append({"cue": cue.index, "type": "short_cue", "detail": f"{dur:.2f}s"})
         if cue.words:
+            if cue.words[0].get("estimated_start"):
+                warnings.append({
+                    "cue": cue.index, "type": "estimated_start",
+                    "detail": f"Check Japanese onset near {cue.start:.2f}s after a long VAD pause.",
+                })
             low_words = [w["word"].strip() for w in cue.words if float(w.get("prob", 1.0)) < 0.45]
             if low_words:
                 warnings.append(

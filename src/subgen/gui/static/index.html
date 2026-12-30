@@ -64,7 +64,7 @@
               <input type="radio" name="mode" value="music" />
               <div>
                 <strong>Music / Vocals</strong>
-                <span>Songs, MVs, orchestral vocals. Vocal isolation + softer VAD + karaoke tags.</span>
+                <span>Songs, MVs, orchestral vocals. Vocal isolation, VAD off and short vocal chunks.</span>
               </div>
             </label>
           </div>
@@ -84,6 +84,7 @@
                 <option value="small">small (~465 MB) — Better Music / Multilingual</option>
                 <option value="distil-medium.en">distil-medium.en (~760 MB) — Distilled HQ English</option>
                 <option value="medium">medium (~1.5 GB) — High Accuracy (slow on CPU)</option>
+                <option value="large-v3">large-v3 (~3 GB) — Multilingual / Translate to English</option>
                 <option value="large-v3-turbo">large-v3-turbo (~1.6 GB) — Best Multilingual Turbo</option>
               </select>
             </div>
@@ -112,7 +113,7 @@
                 </select>
                 <select id="whisperTask" class="compact" title="Offline Whisper task">
                   <option value="transcribe" selected>Transcribe</option>
-                  <option value="translate">Offline → EN</option>
+                  <option value="translate">Whisper → EN only</option>
                 </select>
               </div>
             </div>
@@ -175,6 +176,7 @@
             </div>
           </div>
 
+          <p class="hint" role="status" id="asrHint"></p>
           <label>Optional Whisper Prompt / Glossary / Chorus Hint</label>
           <textarea id="initialPrompt" rows="2" placeholder="Names, technical terms, or known chorus words to reduce mishearings..."></textarea>
 
@@ -444,6 +446,7 @@
         <div class="card tools-side-card">
           <h3>🌐 AI Translation (JA / RU / ID / ES / ZH)</h3>
           <p class="hint">Translates full song in context while locking timestamps. Supports Gemini, OpenRouter, OpenAI, and local OpenCode CLI.</p>
+          <p class="hint" id="cueLanguageHint">For Japanese → Indonesian, transcribe in Japanese first. Choose Indonesian here and enable Romaji for a third track.</p>
           <label>AI Translator Provider</label>
           <select id="translateProvider">
             <option value="gemini" selected>Gemini API</option>
@@ -481,9 +484,11 @@
           <label class="checkbox mt-8"><input type="checkbox" id="chkRomanize" /> Also generate Romaji / Pinyin / Cyrillic reading</label>
           <div class="btn-group mt-8">
             <button class="btn small primary" id="btnTranslateAll">🌐 Translate All Cues</button>
+            <button class="btn small ghost" id="btnCancelTranslate" disabled>Cancel</button>
             <button class="btn small ghost" id="btnSwapTrans" title="Swap Original and Translation text">⇄ Swap Orig/Trans</button>
           </div>
-          <div id="translateStatus" class="hint mt-8"></div>
+          <progress id="translateProgress" aria-label="Translation batches completed" style="width:100%" hidden></progress>
+          <div id="translateStatus" role="status" class="hint mt-8"></div>
 
           <hr class="sep" />
           <h3>Find &amp; Replace</h3>
@@ -702,8 +707,10 @@
         </div>
         <div class="btn-group mt-12">
           <button class="btn primary" id="btnSaveSecrets">💾 Save to _runtime/secrets.json</button>
+          <button class="btn secondary" id="btnTestTranslator">Test Translator (JA → ID)</button>
           <button class="btn secondary" id="btnTestRemoteGpu">🚀 Test Remote GPU Connection</button>
         </div>
+        <div id="translatorTestStatus" role="status" class="hint mt-8">Test sends one sample sentence to the selected provider using saved settings.</div>
         <div id="remoteGpuStatus" class="hint mt-8"></div>
       </div>
 

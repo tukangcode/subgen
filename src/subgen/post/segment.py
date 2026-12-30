@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from subgen.config import SubgenConfig
+from subgen.media.chunking import speech_restart_before
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 _CJK_BREAK_CHARS = ("。", "、", "！", "？", "，", "；", " ", "　")
@@ -39,12 +41,16 @@ def _wrap_cjk(text: str, max_cpl: int, max_lines: int) -> str:
     rest = clean
     while len(rest) > limit and len(lines) + 1 < max_lines:
         cut = -1
-        for i in range(min(limit, len(rest) - 1), max(4, limit // 2), -1):
+        # Keep short final lines balanced and avoid moving punctuation onto its own line.
+        ideal = min(limit, (len(rest) + 1) // 2)
+        for i in range(ideal - 1, max(3, ideal // 2), -1):
             if rest[i] in _CJK_BREAK_CHARS:
                 cut = i + 1
                 break
         if cut <= 0:
-            cut = limit
+            cut = ideal
+        while cut < len(rest) and rest[cut] in "。、！？；，」』）】":
+            cut += 1
         lines.append(rest[:cut].strip())
         rest = rest[cut:].strip()
     if rest:
@@ -71,15 +77,45 @@ def _wrap_lines(text: str, max_cpl: int, max_lines: int) -> str:
     return "\n".join(lines)
 
 
-def build_cues(segments: list[dict[str, Any]], cfg: SubgenConfig) -> list[Cue]:
+def _repair_ja_start(
+    words: list[dict[str, Any]], previous_end: float, audio_wav: Path,
+) -> list[dict[str, Any]]:
+    """VAD may attach the first kanji of a compound to the previous speech interval."""
+    if len(words) < 3:
+        return words
+    first, second = words[:2]
+    if not (re.fullmatch(r"[一-鿿]", first["word"]) and re.match(r"[一-鿿]", second["word"])):
+        return words
+    boundary = float(second["start"])
+    if (abs(float(first["start"]) - previous_end) > 0.05
+            or boundary - float(first["end"]) < 2.0
+            or float(first["end"]) - float(first["start"]) > 0.9):
+        return words
+    onset = speech_restart_before(audio_wav, boundary)
+    if onset is None:
+        return words
+    # Keep the raw ASR cache intact and make the estimate visible to human reviewers.
+    return [{**first, "start": onset, "end": boundary, "estimated_start": True}, *words[1:]]
+
+
+def build_cues(
+    segments: list[dict[str, Any]], cfg: SubgenConfig, *, audio_wav: Path | None = None,
+) -> list[Cue]:
     """Convert filtered ASR segments into readable, non-overlapping subtitle cues (Latin + Cyrillic + CJK)."""
     max_chars = cfg.max_cpl * cfg.max_lines
     raw_cues: list[Cue] = []
 
     for seg in segments:
         words = seg.get("words") or []
+        text = str(seg.get("text", "")).strip()
+        if words and _CJK_RE.search(text):
+            # Some engines return only a subset of word timings or split UTF-8 tokens.
+            # In that case preserve the complete Japanese text at segment granularity.
+            joined = "".join(w["word"] for w in words).strip()
+            if joined != text:
+                compact = [{**w, "word": w["word"].strip()} for w in words]
+                words = compact if "".join(w["word"] for w in compact) == text else []
         if not words:
-            text = str(seg.get("text", "")).strip()
             if not text:
                 continue
             raw_cues.append(
@@ -94,6 +130,9 @@ def build_cues(segments: list[dict[str, Any]], cfg: SubgenConfig) -> list[Cue]:
             )
             continue
 
+        if (audio_wav and raw_cues and cfg.language == "ja" and cfg.mode == "speech"
+                and cfg.task == "transcribe" and cfg.use_vad and cfg.asr_backend != "whisper_cpp"):
+            words = _repair_ja_start(words, raw_cues[-1].end, audio_wav)
         buf: list[dict[str, Any]] = []
         for i, w in enumerate(words):
             buf.append(w)
@@ -105,8 +144,10 @@ def build_cues(segments: list[dict[str, Any]], cfg: SubgenConfig) -> list[Cue]:
                 next_gap = float(words[i + 1]["start"]) - float(w["end"])
 
             hit_punct = w["word"].rstrip().endswith((".", "?", "!", "。", "？", "！"))
+            phrase_end = w["word"].rstrip().endswith(("、", "，", "；"))
             hit_break = (
-                len(cur_text) >= eff_limit
+                (phrase_end and (cur_dur >= cfg.max_duration_s * 0.55 or len(cur_text) >= eff_limit * 0.55))
+                or len(cur_text) >= eff_limit
                 or cur_dur >= cfg.max_duration_s
                 or next_gap >= cfg.max_pause_break_s
                 or (hit_punct and cur_dur >= cfg.min_duration_s)

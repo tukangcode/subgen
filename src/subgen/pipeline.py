@@ -84,10 +84,14 @@ def run_post_and_export(
 ) -> dict[str, Any]:
     raw_segments = transcript.get("segments", [])
     kept, dropped = filter_segments(raw_segments, cfg)
-    cues = build_cues(kept, cfg)
+    audio = cache.path("audio_16k.wav") if cache and cache.exists("audio_16k.wav") else None
+    cues = build_cues(kept, cfg, audio_wav=audio)
+    if not cues:
+        raise RuntimeError(f"No usable cues after filtering ({len(dropped)} dropped). Check mode and audio quality.")
     qa = build_qa_report(cues, dropped, cfg)
 
     if cache is not None:
+        cache.write_json("cue_language.json", transcript.get("language", cfg.language))
         cache.write_json("filtered_dropped.json", dropped)
         cache.write_json("qa_report.json", qa)
         cache.write_json("edited_cues.json", [asdict(c) for c in cues])
@@ -125,6 +129,8 @@ def run_pipeline(
     if not input_path.exists():
         raise FileNotFoundError(f"Input not found: {input_path}")
 
+    if lyrics_path is None:
+        cfg.validate_asr()
     job_id = file_fingerprint(input_path)
     cache = StageCache(Path(cfg.cache_dir), job_id)
     target_dir = (out_dir or input_path.parent).resolve()
@@ -186,7 +192,7 @@ def run_pipeline(
             cache.path("vocals_path.txt").write_text(rel_vocals, encoding="utf-8")
 
     # Stage 3: Optional VAD metadata
-    if cfg.use_vad and (force or not cache.exists("vad_segments.json")):
+    if cfg.asr_backend != "remote_gpu" and cfg.use_vad and (force or not cache.exists("vad_segments.json")):
         _report("vad", 40, "Checking speech/vocal activity windows...")
         windows = detect_speech_windows(
             asr_wav,
@@ -200,7 +206,13 @@ def run_pipeline(
     # Stage 4: Transcription or known-lyrics alignment (config-aware cache!)
     asr_key = _config_hash(
         {
-            "decoder_rev": 2,
+            "decoder_rev": 3,
+            "mode": cfg.mode,
+            "compute_type": cfg.compute_type,
+            "remote_separation": cfg.asr_backend == "remote_gpu" and cfg.separate_vocals,
+            "vad_min_speech_ms": cfg.vad_min_speech_ms,
+            "vad_min_silence_ms": cfg.vad_min_silence_ms,
+            "vad_pad_ms": cfg.vad_pad_ms,
             "model_size": cfg.model_size,
             "language": cfg.language,
             "task": cfg.task,
@@ -242,7 +254,15 @@ def run_pipeline(
                 cfg,
                 progress_cb=lambda p, m: _report("transcribe", p, m),
             )
+        if not transcript.get("segments"):
+            raise RuntimeError(
+                "No segments detected. Check audio, language and model. For songs, try Music with VAD off. "
+                "For Remote GPU, restart the updated worker."
+            )
         transcript["asr_key"] = asr_key
+        if lyrics_path is None and cfg.task == "translate":
+            transcript["source_language"] = transcript.get("language", cfg.language)
+            transcript["language"] = "en"
         cache.write_json(transcript_name, transcript)
     else:
         _report("transcribe", 75, "Reusing cached transcript (exact settings match)...")

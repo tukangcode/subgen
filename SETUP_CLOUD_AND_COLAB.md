@@ -29,48 +29,17 @@ Best for **music/singing**, **multilingual tracks (English / Russian / Japanese 
 
 ---
 
-## Option B — Google Colab Free T4 GPU Worker (3 Minutes, $0, True BS-RoFormer Vocal Separation + Whisper `large-v3-turbo`)
+## Option B — Google Colab
 
-Best when you want **studio-grade neural vocal separation (`BS-RoFormer` / `MDX-Net`)** + **Whisper `large-v3-turbo` (`float16`, `beam=5`, exact word-level karaoke `\k` timing)** with **zero API token limits**.
+1. Upload the bundled **Subgen_GPU_Worker.ipynb** to [Google Colab](https://colab.research.google.com/). For a development checkout, run `python scripts/build_release.py` and use the notebook in `dist/` to embed your current worker.
+2. Select a GPU runtime if available. Run Cell 1, then Cell 2. The second cell checks the worker locally and opens a temporary public tunnel. Keep the private token out of screenshots and shared notebook outputs.
+3. Paste the URL and token into Subgen Tab 5. Save and test. Verify the version is 0.5.5, a GPU is detected and faster-whisper is present. Keep Cell 2 running. Stop it when finished.
+4. In Tab 1 choose Music / Vocals, Remote GPU, Japanese (ja), Transcribe, large-v3-turbo and Accurate. Confirm VAD is off and vocal chunks are on. For an existing file, select Ignore cache on the first retest. Save any previous edits separately before generating again.
+5. For Indonesian and romaji, select AI Translation in Tab 3 and export Trilingual in Tab 4. The worker handles audio. Text translation uses the separately configured provider.
 
-### Step 1: Open the Notebook in Google Colab
-1. Go to **Google Colab**: https://colab.research.google.com/
-2. Click **Upload** (or **File → Upload notebook**) and upload:
-   `worker\Subgen_GPU_Worker.ipynb` from your `subgen` folder.
-   *(Or click **GitHub** tab in Colab → enter `tukangcode/subgen` → open `worker/Subgen_GPU_Worker.ipynb`!)*
+## Option C — Kaggle
 
-### Step 2: Turn On the Free T4 GPU
-1. In Colab's top menu, click **Runtime → Change runtime type**.
-2. Under **Hardware accelerator**, select **T4 GPU** → click **Save**.
-
-### Step 3: Run Cell 1 & Cell 2
-1. Click the Play ▶ button on **Cell 1** (takes ~60–90 seconds once per session to install `faster-whisper`, `audio-separator[gpu]`, and `cloudflared`).
-2. Click the Play ▶ button on **Cell 2**. After ~10 seconds it prints:
-   ```text
-   ================================================================
-    SUBGEN REMOTE GPU WORKER READY!
-    Worker URL : https://something-random.trycloudflare.com
-    Auth Token : xxxxxxxxxxxxxxxxxxxxxxxx
-   ================================================================
-   ```
-3. **Keep that Colab browser tab open** while you transcribe.
-
-### Step 4: Connect Subgen to Your Colab GPU
-1. In **Subgen Studio GUI → Tab 5**, paste the **`Worker URL`** and **`Auth Token`**.
-2. Click **💾 Save to _runtime/secrets.json**.
-3. Click **🚀 Test Remote GPU Connection** — you should see:
-   `✓ Connected! GPU: Tesla T4 (15.0 GB VRAM) • Engines: faster_whisper, audio_separator`
-4. Go to **Tab 1**, select **Preset = Music / Vocals**, set **ASR Backend = 🚀 Remote GPU Worker**, and click **▶ Generate Subtitles**!
-   - Your laptop uploads a tiny compressed audio file (~2 MB), Colab's T4 GPU separates vocals + runs `large-v3-turbo` in ~20 seconds, and the finished cues appear directly in your local Manual Editor!
-
----
-
-## Option C — Kaggle Free GPU (Alternative to Colab — 30 hrs/week Free!)
-1. Go to https://www.kaggle.com/code → **New Notebook** → **File → Import Notebook** → select `worker\Subgen_GPU_Worker.ipynb`.
-2. In the right sidebar:
-   - Turn **Accelerator** to **GPU T4 x2** (or **P100**).
-   - Turn **Internet** to **ON**.
-3. Run Cell 1 & Cell 2 → copy the printed `trycloudflare.com` URL & Token into Subgen Tab 5.
+Import the same notebook. Enable internet and a GPU accelerator if available. Follow steps 2–5 above. If a hosted environment disallows tunnels, use an accessible server running the same worker and keep the token private.
 
 ---
 
