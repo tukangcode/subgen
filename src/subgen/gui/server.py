@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import subprocess
 import sys
 import threading
@@ -48,6 +49,7 @@ from subgen.utils.paths import (
     resolve_portable_media_path,
     save_secrets,
     storage_summary,
+    sync_portable_pth,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -183,7 +185,15 @@ class _TaskManager:
 
         def _worker() -> None:
             configure_portable_env()
-            cmd = [sys.executable, "-m", "pip", "install", "-e", f"{PROJECT_ROOT}[{extra}]"]
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-warn-script-location",
+                "-e",
+                f"{PROJECT_ROOT}[{extra}]",
+            ]
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -200,6 +210,13 @@ class _TaskManager:
                         if len(self.installer["logs"]) > 200:
                             self.installer["logs"] = self.installer["logs"][-200:]
                 rc = proc.wait()
+                if rc == 0:
+                    pth_res = sync_portable_pth()
+                    if pth_res.get("portable"):
+                        with self._lock:
+                            self.installer["logs"].append(
+                                f"Synced drive-letter-portable path ({pth_res.get('rel_src', '')})"
+                            )
                 with self._lock:
                     self.installer["returncode"] = rc
                     self.installer["running"] = False
@@ -222,6 +239,44 @@ class _TaskManager:
 
 
 TASKS = _TaskManager()
+
+
+def _browse_local_file_windows_ps(kind: str = "media") -> str:
+    """Fallback Windows file/folder dialog via PowerShell if tkinter is unavailable."""
+    if kind == "dir":
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Select Folder'; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+        )
+    elif kind == "lyrics":
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Select Lyrics File'; "
+            "$d.Filter = 'Lyrics/Text (*.txt;*.lrc;*.srt)|*.txt;*.lrc;*.srt|All (*.*)|*.*'; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+    else:
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Select Video or Audio File'; "
+            "$d.Filter = 'Media (*.mp4;*.mkv;*.mov;*.webm;*.avi;*.mp3;*.wav;*.flac;*.m4a;*.ogg)|"
+            "*.mp4;*.mkv;*.mov;*.webm;*.avi;*.mp3;*.wav;*.flac;*.m4a;*.ogg|All (*.*)|*.*'; "
+            "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }"
+        )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except Exception:
+        return ""
 
 
 def _browse_local_file(kind: str = "media") -> str:
@@ -248,7 +303,11 @@ def _browse_local_file(kind: str = "media") -> str:
             "print(p or '')"
         )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
-    return res.stdout.strip()
+    if res.returncode == 0:
+        return res.stdout.strip()
+    if os.name == "nt":
+        return _browse_local_file_windows_ps(kind)
+    return ""
 
 
 def _scan_nearby_media() -> list[dict[str, Any]]:

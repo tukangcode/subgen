@@ -5,14 +5,14 @@
 Everything `subgen` downloads or installs is strictly isolated inside **one folder**:
 
 ```text
-E:\subgen\
+G:\subgen\
 ├── launch_gui.bat          <- Double-click to open Subgen Studio in your browser
-├── setup_portable.bat      <- One-time portable install (venv + faster-whisper)
+├── setup_portable.bat      <- One-time portable install (self-contained Python 3.12 + faster-whisper)
 ├── clean_cache.bat         <- Quick interactive cleaner / full runtime disposer
 ├── GUIDE.md                <- This manual (also readable inside GUI Tab 5)
 ├── output\                 <- Default final release exports (.srt, .vtt, .ass, .lrc, .mkv)
-└── _runtime\               <- ALL disposable dependencies, models, tools, secrets, and caches!
-    ├── venv\               <- Isolated Python packages (faster-whisper, audio-separator, demucs)
+└── _runtime\               <- ALL disposable Python, packages, models, tools, secrets, and caches!
+    ├── python\             <- Self-contained relocatable Windows Python 3.12 + site-packages (no host Python needed!)
     ├── secrets.json        <- Portable API keys & Remote GPU URL/Token (git-ignored!)
     ├── models\
     │   ├── huggingface\hub\     <- Downloaded Whisper CTranslate2 models
@@ -20,48 +20,48 @@ E:\subgen\
     │   ├── whisper_cpp\         <- Downloaded GGML models (Termux / ARM64)
     │   └── torch\hub\           <- Downloaded Demucs / Silero VAD checkpoints
     ├── tools\              <- Optional drop-in folder for portable ffmpeg.exe & whisper-cli
-    ├── cache\              <- Per-file cached WAVs, vocals, transcripts (relative paths: survives E:\ <-> F:\!)
+    ├── cache\              <- Per-file cached WAVs, vocals, transcripts (relative paths: survives E:\ <-> F:\ <-> G:\!)
     └── pip_cache\          <- Temporary wheel download cache
 ```
 
 ### Where Are AI Models Saved?
 - **Whisper models** (`tiny`, `base`, `small`, `medium`, `large-v3-turbo`):
-  `E:\subgen\_runtime\models\huggingface\hub\`
+  `<subgen>\_runtime\models\huggingface\hub\`
 - **Demucs & Silero VAD models** (when music separation / Torch VAD is used):
-  `E:\subgen\_runtime\models\torch\hub\checkpoints\`
-- Subgen overrides `HF_HOME`, `HUGGINGFACE_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, and `PIP_CACHE_DIR` automatically on every CLI and GUI run so **nothing leaks onto `C:\`**.
+  `<subgen>\_runtime\models\torch\hub\checkpoints\`
+- Subgen overrides `HF_HOME`, `HUGGINGFACE_HUB_CACHE`, `TORCH_HOME`, `XDG_CACHE_HOME`, `PIP_CACHE_DIR`, and `PYTHONNOUSERSITE=1` automatically on every CLI and GUI run so **nothing leaks onto `C:\`**.
 
 ### How to Dispose Everything Cleanly
 - **Free space while keeping your work**: Run `clean_cache.bat` → Option 1 (deletes heavy `.wav` / stem files, keeps transcripts) or Option 2 (clears all stage cache).
-- **Remove all dependencies, models, and tools**: Delete `E:\subgen\_runtime\` (or run `clean_cache.bat` → Option 4).
-- **Remove the entire app**: Delete `E:\subgen\`. Zero registry keys, zero system pollution.
+- **Remove all dependencies, Python, models, and tools**: Delete `<subgen>\_runtime\` (or run `clean_cache.bat` → Option 4).
+- **Remove the entire app**: Delete the `subgen\` folder. Zero registry keys, zero system pollution.
 
 ---
 
 ## 2. How to Run
 
 ### Option A — GUI Studio (Recommended)
-1. First time only: double-click **`setup_portable.bat`** to create `_runtime\venv` and install `faster-whisper`.
-   *(Or double-click `launch_gui.bat` directly and click **Install ASR** inside Tab 5.)*
+1. First time only: double-click **`setup_portable.bat`** to download a self-contained portable Python into `_runtime\python\` and install `faster-whisper`.
+   *(No system Python required! If you are upgrading from an older broken `_runtime\venv`, `setup_portable.bat` cleans it up automatically while keeping all your models, cache, and secrets.)*
 2. Double-click **`launch_gui.bat`**.
 3. Your browser opens **`http://127.0.0.1:8765/`** automatically.
 
 ### Option B — Command Line (CLI)
 ```powershell
-# Inspect hardware, FFmpeg, portable paths, and installed backends
-_runtime\venv\Scripts\python.exe -m subgen doctor
+# Inspect hardware, FFmpeg, portable Python status, and installed backends
+_runtime\python\python.exe -m subgen doctor
 
 # Generate subtitles (Speech video)
-_runtime\venv\Scripts\python.exe -m subgen run "E:\The Poor Man's Soup.mp4" --mode speech --formats srt,vtt,json
+_runtime\python\python.exe -m subgen run "G:\The Poor Man's Soup.mp4" --mode speech --formats srt,vtt,json
 
 # Generate subtitles (Music / Song)
-_runtime\venv\Scripts\python.exe -m subgen run "E:\Темная ночь - Temnaya noch - Dark is the night, 1943.mp4" --mode music --lang ru --formats srt,ass,lrc,json
+_runtime\python\python.exe -m subgen run "G:\Темная ночь - Temnaya noch - Dark is the night, 1943.mp4" --mode music --lang ru --formats srt,ass,lrc,json
 
 # Search internet lyrics from CLI
-_runtime\venv\Scripts\python.exe -m subgen lyrics-search "Temnaya noch"
+_runtime\python\python.exe -m subgen lyrics-search "Temnaya noch"
 
 # Clean heavy audio cache while keeping transcripts
-_runtime\venv\Scripts\python.exe -m subgen clean --audio-only
+_runtime\python\python.exe -m subgen clean --audio-only
 ```
 
 ---
@@ -118,7 +118,7 @@ Before manually fixing typos in a song, check if official or synced lyrics alrea
 5. Optional **Lossless Video Mux**: Package finalized softsubs + container metadata directly into a release `.mkv` or `.mp4` with FFmpeg `-c copy` (instant, zero quality loss!).
 
 ### Step 5 — Storage, Cloud Reinforcement & Remote GPU
-- Check exact disk usage for `venv`, `models`, `cache`, `tools`, and `pip_cache`.
+- Check exact disk usage for `python`, `models`, `cache`, `tools`, and `pip_cache`.
 - Clean heavy WAVs while keeping transcripts, wipe all cache, or delete downloaded models anytime.
 - **100% Offline Music Upgrade**: Click **Install Offline MDX-Net ONNX (`audio-separator`)** to strip 90–95% of drums/instruments on CPU, and enable **Vocal-Energy Chunks: ON** in Step 1 so long songs never skip verses.
 - **Local-First + Online Reinforcement**:

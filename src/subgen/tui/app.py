@@ -725,7 +725,13 @@ class SubgenTUI:
             self._header("5. Storage, Cache Cleaner & Guide")
             st = storage_summary()
             print(f"  {BOLD}Single-Folder Disposable Runtime:{RESET} {st['runtime_dir']} ({BOLD}{st['total_runtime_human']}{RESET})")
-            for key in ("venv", "models", "cache", "tools", "pip_cache", "output"):
+            py_bytes = st["sizes_bytes"].get("python", 0)
+            venv_bytes = st["sizes_bytes"].get("venv", 0)
+            keys = ["python"] if (py_bytes > 0 or venv_bytes == 0) else []
+            if venv_bytes > 0:
+                keys.append("venv")
+            keys.extend(["models", "cache", "tools", "pip_cache", "output"])
+            for key in keys:
                 print(f"    • {key:10s}: {st['sizes_human'][key]:>9s}  {DIM}{st['paths'][key]}{RESET}")
             if st["models"]:
                 print(f"\n  {BOLD}Downloaded Models:{RESET}")
